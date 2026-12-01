@@ -727,6 +727,19 @@ export function App() {
     }
   };
 
+  const isMapStarted = Boolean(
+    session &&
+      (session.nodes.length > 0 ||
+        session.turns.length > 0 ||
+        session.audio ||
+        (session.hostContext?.length ?? 0) > 0 ||
+        isListening ||
+        isTranscribing ||
+        isDemoRunning ||
+        mapperBusy ||
+        partialText)
+  );
+
   if (authRequired) {
     return (
       <Suspense fallback={<div className="w-screen h-screen bg-[#FAF9F6]" />}>
@@ -782,12 +795,12 @@ export function App() {
             }
           }}
           onToggleMic={() => void handleToggleMic()}
-          onUploadAudio={(f) => void handleUploadAudio(f)}
-          onOpenYouTubeModal={() => openPanel("youtube")}
           onStopTranscribing={() => {
             if (session) void api.stopTranscription(session.id);
           }}
-          onToggleDemo={() => void handleToggleDemo()}
+          onStopDemo={() => {
+            if (isDemoRunning) void handleToggleDemo();
+          }}
           onOpenAgentModal={() => openPanel("agent")}
           onOpenSettings={() => openPanel("settings")}
           inboxItems={inboxItems}
@@ -798,102 +811,107 @@ export function App() {
           onHighlightNodes={handleHighlightNodes}
         />
 
-        <ConklinMetrics
-          stats={stats}
-          lens={lens}
-          onChangeLens={(next) => {
-            setLens(next);
-            setHighlightedNodeIds(new Set());
-          }}
-        />
+        {isMapStarted && (
+          <ConklinMetrics
+            stats={stats}
+            lens={lens}
+            onChangeLens={(next) => {
+              setLens(next);
+              setHighlightedNodeIds(new Set());
+            }}
+          />
+        )}
 
         <div className="flex-1 flex min-h-0 overflow-hidden">
-          {session ? (
-            <TranscriptPanel
-              session={session}
-              partialText={partialText}
-              highlightedTurnIds={highlightedTurnIds}
-              playingTurnId={playingTurnId}
-              seekRequest={seekRequest}
-              activeSpeakerFilter={activeSpeakerFilter}
-              mapperBusy={mapperBusy}
-              isTranscribing={isTranscribing}
-              speechMessage={speechMessage}
-              speechProgress={speechProgress}
-              speechElapsedSec={speechElapsedSec}
-              onAudioTimeUpdate={handleAudioTimeUpdate}
-              onTranscribeSavedAudio={(sec) => void handleTranscribeSavedAudio(sec)}
-              onTrimAudio={async (params) => {
-                try {
-                  const { session: updated } = await api.trimSessionAudio(
-                    session.id,
-                    params
-                  );
-                  cacheSession(updated);
-                  setSelectedNodeId(null);
-                  setHighlightedNodeIds(new Set());
-                  await invalidateSessions();
-                } catch (err) {
-                  reportError("Audio", err);
+          {isMapStarted &&
+            (session ? (
+              <TranscriptPanel
+                session={session}
+                partialText={partialText}
+                highlightedTurnIds={highlightedTurnIds}
+                playingTurnId={playingTurnId}
+                seekRequest={seekRequest}
+                activeSpeakerFilter={activeSpeakerFilter}
+                mapperBusy={mapperBusy}
+                isTranscribing={isTranscribing}
+                speechMessage={speechMessage}
+                speechProgress={speechProgress}
+                speechElapsedSec={speechElapsedSec}
+                onAudioTimeUpdate={handleAudioTimeUpdate}
+                onTranscribeSavedAudio={(sec) => void handleTranscribeSavedAudio(sec)}
+                onTrimAudio={async (params) => {
+                  try {
+                    const { session: updated } = await api.trimSessionAudio(
+                      session.id,
+                      params
+                    );
+                    cacheSession(updated);
+                    setSelectedNodeId(null);
+                    setHighlightedNodeIds(new Set());
+                    await invalidateSessions();
+                  } catch (err) {
+                    reportError("Audio", err);
+                  }
+                }}
+                onStopTranscribing={() => void api.stopTranscription(session.id)}
+                onSelectTurn={handleSelectTurn}
+                onReassignTurnSpeaker={(turnId, patch) =>
+                  void api.updateTurnSpeaker(session.id, turnId, patch)
                 }
-              }}
-              onStopTranscribing={() => void api.stopTranscription(session.id)}
-              onSelectTurn={handleSelectTurn}
-              onReassignTurnSpeaker={(turnId, patch) =>
-                void api.updateTurnSpeaker(session.id, turnId, patch)
-              }
-              onFilterSpeaker={(spkId) => {
-                setActiveSpeakerFilter(spkId);
-                setHighlightedNodeIds(new Set());
-              }}
-              onRenameSpeaker={(spkId, name) =>
-                void api.renameSpeaker(session.id, spkId, name)
-              }
-              onSubmitManualTurn={async (speakerChannel, text) => {
-                await api.addTurn(
-                  session.id,
-                  { speakerChannel, text, source: "manual" },
-                  session.autoMap
-                );
-              }}
-              onToggleAutoMap={(autoMap) =>
-                void api.updateSession(session.id, { autoMap })
-              }
-              onAnalyzeUnmapped={() =>
-                void api
-                  .analyzeMap(session.id, false)
-                  .catch((err) => reportError("Mapper", err))
-              }
-              onDropAudioFile={(f) => void handleUploadAudio(f)}
-            />
-          ) : (
-            <TranscriptPanelSkeleton />
-          )}
+                onFilterSpeaker={(spkId) => {
+                  setActiveSpeakerFilter(spkId);
+                  setHighlightedNodeIds(new Set());
+                }}
+                onRenameSpeaker={(spkId, name) =>
+                  void api.renameSpeaker(session.id, spkId, name)
+                }
+                onSubmitManualTurn={async (speakerChannel, text) => {
+                  await api.addTurn(
+                    session.id,
+                    { speakerChannel, text, source: "manual" },
+                    session.autoMap
+                  );
+                }}
+                onToggleAutoMap={(autoMap) =>
+                  void api.updateSession(session.id, { autoMap })
+                }
+                onAnalyzeUnmapped={() =>
+                  void api
+                    .analyzeMap(session.id, false)
+                    .catch((err) => reportError("Mapper", err))
+                }
+                onDropAudioFile={(f) => void handleUploadAudio(f)}
+              />
+            ) : (
+              <TranscriptPanelSkeleton />
+            ))}
 
           <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
-            <HostContextBar
-              items={session?.hostContext}
-              speakers={session?.speakers}
-              onAddContext={(category: HostContextCategory, summary: string) => {
-                if (!session) return;
-                void api.applyMapOps(session.id, {
-                  actor: "human",
-                  summary: `Added session ${category.replace(/_/g, " ")} context`,
-                  ops: [{ op: "add_host_context", category, summary }],
-                });
-              }}
-              onRemoveContext={(id: string) => {
-                if (!session) return;
-                void api.applyMapOps(session.id, {
-                  actor: "human",
-                  ops: [{ op: "remove_host_context", id }],
-                });
-              }}
-              onFocusTurn={(turnId) => {
-                const turn = session?.turns.find((t) => t.id === turnId);
-                if (turn) handleSelectTurn(turn);
-              }}
-            />
+            {isMapStarted && (
+              <HostContextBar
+                items={session?.hostContext}
+                speakers={session?.speakers}
+                onAddContext={(category: HostContextCategory, summary: string) => {
+                  if (!session) return;
+                  void api.applyMapOps(session.id, {
+                    actor: "human",
+                    summary: `Added session ${category.replace(/_/g, " ")} context`,
+                    ops: [{ op: "add_host_context", category, summary }],
+                  });
+                }}
+                onRemoveContext={(id: string) => {
+                  if (!session) return;
+                  void api.applyMapOps(session.id, {
+                    actor: "human",
+                    ops: [{ op: "remove_host_context", id }],
+                  });
+                }}
+                onFocusTurn={(turnId) => {
+                  const turn = session?.turns.find((t) => t.id === turnId);
+                  if (turn) handleSelectTurn(turn);
+                }}
+              />
+            )}
 
             {session && stats ? (
               <DialogueMapCanvas
@@ -920,40 +938,42 @@ export function App() {
             )}
           </div>
 
-          <NodeInspector
-            session={session}
-            selectedNode={selectedNode}
-            onClose={() => setSelectedNodeId(null)}
-            onUpdateNode={(id, patch) => {
-              if (!session) return;
-              void api.applyMapOps(session.id, {
-                actor: "human",
-                ops: [{ op: "update_node", id, ...patch }],
-              });
-            }}
-            onDeleteNode={(id) => {
-              setSelectedNodeId(null);
-              if (!session) return;
-              void api.applyMapOps(session.id, {
-                actor: "human",
-                summary: "Removed node branch",
-                ops: [{ op: "delete_node", id, cascade: true }],
-              });
-            }}
-            onAddChild={(parentId, type, label) => {
-              if (!session) return;
-              void api.applyMapOps(session.id, {
-                actor: "human",
-                summary: `Added ${IBIS_NODE_META[type].shortName} node`,
-                ops: [{ op: "add_node", parentId, type, label }],
-              });
-            }}
-            onFocusTurn={(turnId) => {
-              const turn = session?.turns.find((t) => t.id === turnId);
-              if (turn) handleSelectTurn(turn);
-            }}
-            onSelectNode={(id) => setSelectedNodeId(id)}
-          />
+          {isMapStarted && (
+            <NodeInspector
+              session={session}
+              selectedNode={selectedNode}
+              onClose={() => setSelectedNodeId(null)}
+              onUpdateNode={(id, patch) => {
+                if (!session) return;
+                void api.applyMapOps(session.id, {
+                  actor: "human",
+                  ops: [{ op: "update_node", id, ...patch }],
+                });
+              }}
+              onDeleteNode={(id) => {
+                setSelectedNodeId(null);
+                if (!session) return;
+                void api.applyMapOps(session.id, {
+                  actor: "human",
+                  summary: "Removed node branch",
+                  ops: [{ op: "delete_node", id, cascade: true }],
+                });
+              }}
+              onAddChild={(parentId, type, label) => {
+                if (!session) return;
+                void api.applyMapOps(session.id, {
+                  actor: "human",
+                  summary: `Added ${IBIS_NODE_META[type].shortName} node`,
+                  ops: [{ op: "add_node", parentId, type, label }],
+                });
+              }}
+              onFocusTurn={(turnId) => {
+                const turn = session?.turns.find((t) => t.id === turnId);
+                if (turn) handleSelectTurn(turn);
+              }}
+              onSelectNode={(id) => setSelectedNodeId(id)}
+            />
+          )}
         </div>
 
         {/* Panels load on demand (see components/panels.tsx) */}
