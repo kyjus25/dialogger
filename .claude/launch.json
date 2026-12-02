@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "dialogger-scratch",
+      "runtimeExecutable": "env",
+      "runtimeArgs": [
+        "DIALOGGER_PORT=4321",
+        "DIALOGGER_DATA_DIR=/private/tmp/claude-501/-Users-kyjus25--claude-spares-spare-nCrmwm/d74594a6-b99f-49b2-bad7-04076a49baf5/scratchpad/data",
+        "DIALOGGER_API_KEY=",
+        "pnpm",
+        "dev"
+      ],
+      "port": 4321
+    }
+  ]
+}

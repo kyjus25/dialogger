@@ -1,0 +1,547 @@
+#!/usr/bin/env node
+
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+
+const MAX_SPEAKERS = 8;
+const DEFAULT_OFFLINE_ASR =
+  process.env.NEMO_SPEECH_OFFLINE_ASR || "parakeet-tdt";
+const DEFAULT_DIAR_MODEL =
+  process.env.NEMO_SPEECH_DIAR_MODEL || "nemotron-3-diarization";
+const DEFAULT_PAUSE_SEC = 2.2;
+
+const USAGE = `Usage: transcribe [options] <audio-file> [<audio-file> ...]
+
+Transcribe and diarize audio/video files (.m4a, .mp3, .wav, .mp4, etc.)
+using local ffmpeg + nemo-speech, writing <filename>.txt next to each input.
+Speakers are labeled Speaker 1 through Speaker 8.
+
+Options:
+  -o, --output <path>       Write output to <path> (single input only; "-" for stdout)
+      --stdout              Write transcript to stdout instead of a .txt file
+      --no-timestamps       Omit timestamps from transcript lines
+      --model <name>        ASR model (default: ${DEFAULT_OFFLINE_ASR})
+      --diar-model <name>   Diarization model (default: ${DEFAULT_DIAR_MODEL})
+      --pause <seconds>     Split same-speaker turns after pause > N sec (default: ${DEFAULT_PAUSE_SEC})
+  -v, --verbose             Stream ffmpeg and nemo-speech output to stderr
+  -q, --quiet               Suppress progress messages on stderr
+  -h, --help                Show this help message
+`;
+
+/**
+ * Derive the default .txt output path next to the input file.
+ * e.g. /path/to/meeting.m4a -> /path/to/meeting.txt
+ */
+export function defaultOutputPath(inputPath) {
+  const parsed = path.parse(inputPath);
+  return path.join(parsed.dir, `${parsed.name}.txt`);
+}
+
+/**
+ * Format seconds as MM:SS, or H:MM:SS when hours are used.
+ */
+export function formatTimestamp(sec, includeHours = false) {
+  const total = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (includeHours || hours > 0) {
+    return `${hours}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+/**
+ * Extract the JSON object from nemo-speech stdout, ignoring any status lines.
+ */
+export function parseNemoJson(stdout) {
+  const trimmed = stdout.trim();
+  if (!trimmed) {
+    throw new Error("nemo-speech produced empty output");
+  }
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const firstBrace = trimmed.indexOf("{");
+    const lastBrace = trimmed.lastIndexOf("}");
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
+    }
+    throw new Error(`Failed to parse nemo-speech JSON output: ${trimmed.slice(0, 200)}`);
+  }
+}
+
+/**
+ * Align word-level ASR timestamps against diarization segments when words
+ * do not already carry speaker IDs.
+ */
+export function alignWordsToSegments(words, segments) {
+  if (!segments.length) return words;
+  const sortedSegs = [...segments].sort((a, b) => a.start - b.start);
+
+  return words.map((w) => {
+    let bestSpeaker = w.speaker ?? 1;
+    let bestOverlap = 0;
+
+    for (const seg of sortedSegs) {
+      if (seg.end < w.start) continue;
+      if (seg.start > w.end) break;
+      const ov = Math.min(w.end, seg.end) - Math.max(w.start, seg.start);
+      if (ov > bestOverlap) {
+        bestOverlap = ov;
+        bestSpeaker = seg.speaker;
+      }
+    }
+
+    if (bestOverlap <= 0) {
+      const mid = (w.start + w.end) / 2;
+      let minDist = 0.85;
+      for (const seg of sortedSegs) {
+        const dist =
+          mid < seg.start
+            ? seg.start - mid
+            : mid > seg.end
+              ? mid - seg.end
+              : 0;
+        if (dist < minDist) {
+          minDist = dist;
+          bestSpeaker = seg.speaker;
+        }
+      }
+    }
+
+    return { ...w, speaker: bestSpeaker };
+  });
+}
+
+function parseSpeakerKey(raw) {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 1) {
+    return Math.round(raw);
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    return raw.trim();
+  }
+  return null;
+}
+
+/**
+ * Group word-level timestamps into speaker turns and normalize speaker labels
+ * to Speaker 1 through Speaker 8 in order of first appearance.
+ */
+export function buildDiarizedTurns(parsed, pauseThresholdSec = DEFAULT_PAUSE_SEC) {
+  let rawWords = Array.isArray(parsed?.words) ? parsed.words : [];
+
+  if (
+    rawWords.length > 0 &&
+    Array.isArray(parsed?.segments) &&
+    parsed.segments.length > 0 &&
+    rawWords.every((w) => parseSpeakerKey(w.speaker) === null)
+  ) {
+    rawWords = alignWordsToSegments(rawWords, parsed.segments);
+  }
+
+  const sorted = [...rawWords].sort((a, b) => (a.start ?? 0) - (b.start ?? 0));
+
+  const speakerSlotMap = new Map();
+  let nextSlot = 1;
+  const resolveSpeakerSlot = (rawSpeaker, fallbackSlot) => {
+    const key = parseSpeakerKey(rawSpeaker);
+    if (key === null) {
+      if (fallbackSlot !== undefined) return fallbackSlot;
+      return resolveSpeakerSlot(1);
+    }
+    let slot = speakerSlotMap.get(key);
+    if (slot === undefined) {
+      slot = Math.min(MAX_SPEAKERS, nextSlot);
+      if (nextSlot < MAX_SPEAKERS) nextSlot++;
+      speakerSlotMap.set(key, slot);
+    }
+    return slot;
+  };
+
+  const turns = [];
+  let current = null;
+
+  for (const w of sorted) {
+    const token = typeof w.word === "string" ? w.word.trim() : "";
+    if (!token) continue;
+
+    const start = typeof w.start === "number" && Number.isFinite(w.start) ? w.start : 0;
+    const end = typeof w.end === "number" && Number.isFinite(w.end) ? w.end : start;
+    const speaker = resolveSpeakerSlot(w.speaker, current?.speaker);
+
+    const shouldSplit =
+      !current ||
+      current.speaker !== speaker ||
+      start - current.endSec > pauseThresholdSec;
+
+    if (shouldSplit) {
+      if (current) {
+        current.text = current.text.trim();
+        turns.push(current);
+      }
+      current = {
+        speaker,
+        speakerLabel: `Speaker ${speaker}`,
+        text: token,
+        startSec: Number(start.toFixed(2)),
+        endSec: Number(end.toFixed(2)),
+      };
+    } else {
+      const sep = /^[,.;:!?)]/.test(token) ? "" : " ";
+      current.text += sep + token;
+      current.endSec = Number(Math.max(current.endSec, end).toFixed(2));
+    }
+  }
+
+  if (current) {
+    current.text = current.text.trim();
+    turns.push(current);
+  }
+
+  if (turns.length === 0 && typeof parsed?.text === "string" && parsed.text.trim()) {
+    const dur =
+      typeof parsed.duration === "number" && Number.isFinite(parsed.duration)
+        ? Number(parsed.duration.toFixed(2))
+        : 0;
+    turns.push({
+      speaker: 1,
+      speakerLabel: "Speaker 1",
+      text: parsed.text.trim(),
+      startSec: 0,
+      endSec: dur,
+    });
+  }
+
+  return turns;
+}
+
+/**
+ * Render diarized turns as plain text.
+ */
+export function formatTranscript(turns, options = {}) {
+  if (!turns.length) return "";
+  const timestamps = options.timestamps !== false;
+  const maxSec = turns.reduce((m, t) => Math.max(m, t.endSec || 0), 0);
+  const includeHours = maxSec >= 3600;
+
+  const lines = turns.map((turn) => {
+    const label = `Speaker ${Math.min(MAX_SPEAKERS, Math.max(1, Math.round(turn.speaker)))}`;
+    if (!timestamps) {
+      return `${label}: ${turn.text}`;
+    }
+    const start = formatTimestamp(turn.startSec, includeHours);
+    const end = formatTimestamp(turn.endSec, includeHours);
+    return `[${start} - ${end}] ${label}: ${turn.text}`;
+  });
+
+  return `${lines.join("\n")}\n`;
+}
+
+function runCommand(cmd, args, { signal, onStderr } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      signal,
+    });
+
+    const stdoutChunks = [];
+    const stderrChunks = [];
+
+    child.stdout.on("data", (chunk) => stdoutChunks.push(chunk));
+    child.stderr.on("data", (chunk) => {
+      stderrChunks.push(chunk);
+      if (onStderr) onStderr(chunk.toString("utf8"));
+    });
+
+    child.on("error", (err) => {
+      reject(err);
+    });
+
+    child.on("close", (code, sig) => {
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = Buffer.concat(stderrChunks).toString("utf8");
+      if (code === 0) {
+        resolve({ stdout, stderr });
+      } else {
+        const detail = stderr.trim().split("\n").slice(-5).join("\n");
+        const reason = sig ? `killed by ${sig}` : `exited with code ${code}`;
+        const err = new Error(
+          detail ? `${cmd} ${reason}:\n${detail}` : `${cmd} ${reason}`
+        );
+        err.exitCode = code;
+        reject(err);
+      }
+    });
+  });
+}
+
+async function ensureBinary(bin, installHint, checkArgs = ["--version"]) {
+  try {
+    await runCommand(bin, checkArgs);
+  } catch (err) {
+    if (err && err.code === "ENOENT") {
+      throw new Error(`"${bin}" not found on PATH. ${installHint}`);
+    }
+    // Non-ENOENT errors mean the binary exists; let the real call report details if needed.
+  }
+}
+
+async function convertToWav16kMono(inputPath, { ffmpegBin, signal, onStderr }) {
+  const wavPath = path.join(
+    os.tmpdir(),
+    `dialogger-cli-${crypto.randomBytes(6).toString("hex")}.wav`
+  );
+  const cleanup = () => {
+    try {
+      fs.unlinkSync(wavPath);
+    } catch {
+      // ignore
+    }
+  };
+
+  try {
+    await runCommand(
+      ffmpegBin,
+      [
+        "-y",
+        "-i",
+        inputPath,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "pcm_s16le",
+        wavPath,
+      ],
+      { signal, onStderr }
+    );
+    return { wavPath, cleanup };
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
+async function transcribeFile(inputPath, options) {
+  const {
+    nemoBin,
+    ffmpegBin,
+    asrModel,
+    diarModel,
+    pauseSec,
+    timestamps,
+    verbose,
+    quiet,
+    signal,
+  } = options;
+
+  const log = (msg) => {
+    if (!quiet) process.stderr.write(`${msg}\n`);
+  };
+  const onStderr =
+    verbose && !quiet ? (chunk) => process.stderr.write(chunk) : undefined;
+
+  let stat;
+  try {
+    stat = fs.statSync(inputPath);
+  } catch {
+    throw new Error(`Input file not found: ${inputPath}`);
+  }
+  if (!stat.isFile()) {
+    throw new Error(`Not a regular file: ${inputPath}`);
+  }
+
+  log(`Converting ${path.basename(inputPath)} to 16 kHz mono WAV...`);
+  const { wavPath, cleanup } = await convertToWav16kMono(inputPath, {
+    ffmpegBin,
+    signal,
+    onStderr,
+  });
+
+  try {
+    log(`Transcribing & diarizing (${asrModel} + ${diarModel})...`);
+    const { stdout } = await runCommand(
+      nemoBin,
+      [
+        "transcribe",
+        wavPath,
+        "--model",
+        asrModel,
+        "--json",
+        "--diarize",
+        "--diar-model",
+        diarModel,
+      ],
+      { signal, onStderr }
+    );
+
+    const parsed = parseNemoJson(stdout);
+    const turns = buildDiarizedTurns(parsed, pauseSec);
+    return {
+      turns,
+      text: formatTranscript(turns, { timestamps }),
+    };
+  } finally {
+    cleanup();
+  }
+}
+
+export async function main(argv) {
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      options: {
+        output: { type: "string", short: "o" },
+        stdout: { type: "boolean", default: false },
+        "no-timestamps": { type: "boolean", default: false },
+        model: { type: "string", default: DEFAULT_OFFLINE_ASR },
+        "diar-model": { type: "string", default: DEFAULT_DIAR_MODEL },
+        pause: { type: "string", default: String(DEFAULT_PAUSE_SEC) },
+        verbose: { type: "boolean", short: "v", default: false },
+        quiet: { type: "boolean", short: "q", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    });
+  } catch (err) {
+    process.stderr.write(`Error: ${err.message}\n\n${USAGE}`);
+    return 2;
+  }
+
+  const { values, positionals } = parsed;
+
+  if (values.help) {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+
+  if (positionals.length === 0) {
+    process.stderr.write(`Error: provide at least one audio file.\n\n${USAGE}`);
+    return 2;
+  }
+
+  if (values.output && positionals.length > 1) {
+    process.stderr.write(
+      `Error: --output cannot be used with multiple input files.\n`
+    );
+    return 2;
+  }
+
+  const pauseSec = Number(values.pause);
+  if (!Number.isFinite(pauseSec) || pauseSec < 0) {
+    process.stderr.write(`Error: --pause must be a non-negative number.\n`);
+    return 2;
+  }
+
+  const nemoBin = process.env.NEMO_SPEECH_BIN || "nemo-speech";
+  const ffmpegBin = process.env.FFMPEG_BIN || "ffmpeg";
+
+  await ensureBinary(
+    ffmpegBin,
+    "Install ffmpeg first (e.g. `brew install ffmpeg` or `sudo apt install ffmpeg`).",
+    ["-version"]
+  );
+  await ensureBinary(
+    nemoBin,
+    "Install NeMo-Speech.cpp first: curl -fsSL https://github.com/NVIDIA/NeMo-Speech.cpp/raw/main/scripts/install.sh | sh",
+    ["--version"]
+  );
+
+  const ac = new AbortController();
+  const onSignal = (sig) => {
+    ac.abort(new Error(`Interrupted (${sig})`));
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+
+  try {
+    const writeToStdout = values.stdout || values.output === "-";
+
+    for (const inputPath of positionals) {
+      const outPath = writeToStdout
+        ? null
+        : values.output || defaultOutputPath(inputPath);
+
+      if (
+        outPath &&
+        path.resolve(outPath) === path.resolve(inputPath)
+      ) {
+        throw new Error(
+          `Refusing to overwrite input file "${inputPath}". Pass -o <path> to choose a different output.`
+        );
+      }
+
+      const { text, turns } = await transcribeFile(inputPath, {
+        nemoBin,
+        ffmpegBin,
+        asrModel: values.model,
+        diarModel: values["diar-model"],
+        pauseSec,
+        timestamps: !values["no-timestamps"],
+        verbose: values.verbose,
+        quiet: values.quiet,
+        signal: ac.signal,
+      });
+
+      if (turns.length === 0 && !values.quiet) {
+        process.stderr.write(`Warning: no speech detected in ${inputPath}\n`);
+      }
+
+      if (writeToStdout) {
+        process.stdout.write(text);
+      } else {
+        fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+        fs.writeFileSync(outPath, text, "utf8");
+        if (!values.quiet) {
+          const speakerCount = new Set(turns.map((t) => t.speaker)).size;
+          process.stderr.write(
+            `Saved ${turns.length} turn${turns.length === 1 ? "" : "s"} (${speakerCount} speaker${speakerCount === 1 ? "" : "s"}) to ${outPath}\n`
+          );
+        }
+        process.stdout.write(`${outPath}\n`);
+      }
+    }
+
+    return 0;
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+  }
+}
+
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      fs.realpathSync(process.argv[1]) ===
+      fs.realpathSync(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
+  main(process.argv.slice(2))
+    .then((code) => {
+      process.exitCode = code;
+    })
+    .catch((err) => {
+      if (err?.name === "AbortError") {
+        process.stderr.write("Cancelled.\n");
+        process.exitCode = 130;
+        return;
+      }
+      process.stderr.write(`Error: ${err?.message || err}\n`);
+      process.exitCode = 1;
+    });
+}
