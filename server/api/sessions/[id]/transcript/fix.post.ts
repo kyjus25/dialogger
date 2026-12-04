@@ -1,6 +1,7 @@
 import { defineHandler, defineRouteMeta } from "nitro";
 import type { FixTranscriptResponse } from "../../../../../shared/schemas/contracts";
 import { fail, getSessionParam } from "../../../../lib/http";
+import { finishTranscribeJob, startTranscribeJob } from "../../../../lib/jobs";
 import { dialogueMapper } from "../../../../lib/mapper";
 import { sessionStore } from "../../../../lib/store";
 
@@ -68,8 +69,28 @@ export default defineHandler(async (event) => {
   }
 
   const startGen = sessionStore.getGeneration(session.id);
+  const ctrl = startTranscribeJob(session.id);
+  sessionStore.broadcast(session.id, {
+    type: "mapper.status",
+    status: "analyzing",
+    message: `Fixing transcript (${session.turns.length} turns)…`,
+  });
+
   try {
-    const { summary, groups } = await dialogueMapper.fixTranscript(session);
+    const { summary, groups } = await dialogueMapper.fixTranscript(session, {
+      signal: ctrl.signal,
+      onProgress: ({ windowStart, windowEnd, total, progress }) => {
+        sessionStore.broadcast(session.id, {
+          type: "mapper.status",
+          status: "analyzing",
+          message:
+            progress !== undefined
+              ? `Fixing transcript (turns ${windowStart}–${windowEnd} of ${total})…`
+              : `Fixing transcript (${total} turns)…`,
+          ...(progress !== undefined ? { progress } : {}),
+        });
+      },
+    });
     if (
       !sessionStore.getSession(session.id) ||
       sessionStore.getGeneration(session.id) !== startGen
@@ -84,6 +105,15 @@ export default defineHandler(async (event) => {
       summary,
     } satisfies FixTranscriptResponse;
   } catch (err) {
+    if (ctrl.signal.aborted) {
+      return fail(409, "Transcript fix was stopped.");
+    }
     return fail(500, err instanceof Error ? err.message : String(err));
+  } finally {
+    finishTranscribeJob(session.id, ctrl);
+    sessionStore.broadcast(session.id, {
+      type: "mapper.status",
+      status: "idle",
+    });
   }
 });

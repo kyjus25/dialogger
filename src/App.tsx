@@ -647,7 +647,12 @@ export function App() {
   const handleFixTranscript = async () => {
     if (!session || fixingTranscript) return;
     const targetId = session.id;
-    patchSessionLive(targetId, { fixingTranscript: true });
+    patchSessionLive(targetId, {
+      fixingTranscript: true,
+      mapperBusy: true,
+      mapperMessage: `Fixing transcript (${session.turns.length} turns)…`,
+      mapperProgress: undefined,
+    });
     try {
       const res = await api.fixTranscript(targetId);
       cacheSession(res.session);
@@ -667,7 +672,12 @@ export function App() {
     } catch (err) {
       reportError("Transcript", err);
     } finally {
-      patchSessionLive(targetId, { fixingTranscript: false });
+      patchSessionLive(targetId, {
+        fixingTranscript: false,
+        mapperBusy: false,
+        mapperMessage: undefined,
+        mapperProgress: undefined,
+      });
     }
   };
 
@@ -964,6 +974,8 @@ export function App() {
                 seekRequest={seekRequest}
                 activeSpeakerFilter={activeSpeakerFilter}
                 mapperBusy={mapperBusy}
+                mapperMessage={mapperMessage}
+                mapperProgress={mapperProgress}
                 fixingTranscript={fixingTranscript}
                 llmEnabled={llmEnabled}
                 isTranscribing={isTranscribing}

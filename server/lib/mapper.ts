@@ -411,8 +411,17 @@ export class DialogueMapperEngine {
    * Processes long transcripts in sliding windows so cross-boundary splits merge cleanly.
    */
   async fixTranscript(
-    session: DialogueSession
-  ): Promise<{ summary: string; groups: TranscriptFixGroup[] }> {
+    session: DialogueSession,
+    options?: {
+      signal?: AbortSignal;
+      onProgress?: (info: {
+        windowStart: number;
+        windowEnd: number;
+        total: number;
+        progress?: number;
+      }) => void;
+    }
+  ): Promise<{ summary: string; groups: TranscriptFixGroup[]; cancelled?: boolean }> {
     if (!this.canRunLLM()) {
       throw new Error(
         "Fix transcript requires an LLM model. Enable LLM Model in Settings first."
@@ -430,6 +439,7 @@ export class DialogueMapperEngine {
     }
 
     const WINDOW_SIZE = 25;
+    const initialTotal = session.turns.length;
     let workingTurns = [...session.turns];
     const originMap = new Map<string, string[]>(
       workingTurns.map((t) => [t.id, [t.id]])
@@ -437,12 +447,36 @@ export class DialogueMapperEngine {
     const summaries: string[] = [];
 
     let cursor = 0;
+    let processedOriginal = 0;
+    let cancelled = false;
     while (cursor < workingTurns.length) {
+      if (options?.signal?.aborted) {
+        cancelled = true;
+        break;
+      }
       const slice = workingTurns.slice(cursor, cursor + WINDOW_SIZE);
       if (slice.length < 2) break;
 
+      const windowOrigCount = slice.reduce(
+        (acc, t) => acc + (originMap.get(t.id)?.length ?? 1),
+        0
+      );
+      const windowStart = Math.min(initialTotal, processedOriginal + 1);
+      const windowEnd = Math.min(initialTotal, processedOriginal + windowOrigCount);
+      options?.onProgress?.({
+        windowStart,
+        windowEnd,
+        total: initialTotal,
+        progress: initialTotal > WINDOW_SIZE ? processedOriginal / initialTotal : undefined,
+      });
+
       const userPrompt = buildTranscriptFixUserPrompt(session, slice);
-      const rawText = await this.callLLM(TRANSCRIPT_FIX_SYSTEM_PROMPT, userPrompt, 3200);
+      const rawText = await this.callLLM(
+        TRANSCRIPT_FIX_SYSTEM_PROMPT,
+        userPrompt,
+        3200,
+        options?.signal
+      );
       const parsed = TranscriptFixResponseSchema.parse(
         JSON.parse(extractJsonObject(rawText))
       );
@@ -484,6 +518,11 @@ export class DialogueMapperEngine {
 
       if (after.length === 0) break;
       // Overlap by 1 turn so a split across window boundaries can merge in the next pass
+      const advancedTurns = nextSlice.slice(0, Math.max(1, nextSlice.length - 1));
+      processedOriginal += advancedTurns.reduce(
+        (acc, t) => acc + (originMap.get(t.id)?.length ?? 1),
+        0
+      );
       cursor = before.length + Math.max(1, nextSlice.length - 1);
     }
 
@@ -498,14 +537,19 @@ export class DialogueMapperEngine {
         summaries[summaries.length - 1] ||
         `Cleaned transcript via ${this.config.provider}:${this.config.model}`,
       groups,
+      ...(cancelled ? { cancelled: true } : {}),
     };
   }
 
   private async callLLM(
     systemPrompt: string,
     userPrompt: string,
-    maxTokens = 1800
+    maxTokens = 1800,
+    signal?: AbortSignal
   ): Promise<string> {
+    const httpSignal = signal
+      ? AbortSignal.any([AbortSignal.timeout(60_000), signal])
+      : AbortSignal.timeout(60_000);
     if (this.config.provider === "claude-cli") {
       // The prompt goes on stdin: it grows with the session and could exceed argv limits.
       let stdout: string;
@@ -576,7 +620,7 @@ export class DialogueMapperEngine {
           system: systemPrompt,
           messages: [{ role: "user", content: userPrompt }],
         }),
-        signal: AbortSignal.timeout(60_000),
+        signal: httpSignal,
       });
       if (!res.ok) {
         throw new Error(`Anthropic API HTTP ${res.status}: ${await res.text()}`);
@@ -606,7 +650,7 @@ export class DialogueMapperEngine {
           { role: "user", content: userPrompt },
         ],
       }),
-      signal: AbortSignal.timeout(60_000),
+      signal: httpSignal,
     });
     if (!res.ok) {
       throw new Error(`LLM API HTTP ${res.status}: ${await res.text()}`);

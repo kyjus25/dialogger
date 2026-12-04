@@ -84,6 +84,8 @@ interface TranscriptPanelProps {
   seekRequest: { sec: number; nonce: number } | null;
   activeSpeakerFilter: string | null;
   mapperBusy: boolean;
+  mapperMessage?: string;
+  mapperProgress?: number;
   fixingTranscript: boolean;
   llmEnabled: boolean;
   isTranscribing: boolean;
@@ -120,6 +122,8 @@ export function TranscriptPanel({
   seekRequest,
   activeSpeakerFilter,
   mapperBusy,
+  mapperMessage,
+  mapperProgress,
   fixingTranscript,
   llmEnabled,
   isTranscribing,
@@ -466,6 +470,49 @@ export function TranscriptPanel({
           </div>
         )}
       </div>
+
+      {/* Inline Fix Transcript Progress Banner */}
+      {fixingTranscript && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="px-4 py-2.5 bg-blue-50/80 border-b border-blue-200/80 space-y-1.5"
+        >
+          <div className="flex items-center justify-between gap-2 text-xs text-blue-900">
+            <span className="inline-flex items-center gap-1.5 font-medium truncate">
+              <Loader2 className="w-3.5 h-3.5 text-blue-600 animate-spin shrink-0" />
+              <span className="truncate">{mapperMessage || "Fixing transcript…"}</span>
+            </span>
+            {mapperProgress !== undefined && (
+              <span className="font-mono-code text-[11px] text-blue-700 tabular-nums shrink-0">
+                {Math.min(100, Math.max(0, Math.round(mapperProgress * 100)))}%
+              </span>
+            )}
+          </div>
+          <div
+            className="h-1.5 w-full rounded-full bg-blue-100 overflow-hidden"
+            role="progressbar"
+            aria-valuenow={
+              mapperProgress !== undefined
+                ? Math.min(100, Math.max(0, Math.round(mapperProgress * 100)))
+                : undefined
+            }
+            aria-valuemin={0}
+            aria-valuemax={100}
+          >
+            {mapperProgress !== undefined ? (
+              <div
+                className="h-full bg-blue-600 rounded-full transition-all duration-300"
+                style={{
+                  width: `${Math.min(100, Math.max(0, Math.round(mapperProgress * 100)))}%`,
+                }}
+              />
+            ) : (
+              <div className="h-full w-2/5 bg-blue-600 rounded-full animate-progress-indeterminate" />
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Unmapped Turns Banner */}
       {unmappedCount > 0 && (
