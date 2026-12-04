@@ -305,16 +305,15 @@ export function TopBar({
         </Tooltip>
 
         {/* Agent API Button */}
-        <Tooltip content="Connect an AI agent or model to drive this live Dialogue Map">
+        <Tooltip content="Agent API — Connect an AI agent or model to drive this live Dialogue Map" label>
           <button
             type="button"
             onClick={onOpenAgentModal}
             disabled={!session}
             {...preloadOnIntent("agent")}
-            className="cursor-pointer disabled:cursor-not-allowed inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-blue-50 border border-blue-200 text-blue-800 hover:bg-blue-100 transition disabled:opacity-50"
+            className="cursor-pointer disabled:cursor-not-allowed p-1.5 rounded-lg bg-blue-50 border border-blue-200 text-blue-800 hover:bg-blue-100 transition disabled:opacity-50"
           >
-            <Bot className="w-3.5 h-3.5" />
-            <span className="sr-only md:not-sr-only">Agent API</span>
+            <Bot className="w-4 h-4" />
           </button>
         </Tooltip>
 
@@ -325,15 +324,14 @@ export function TopBar({
             align="right"
             className="w-52 bg-white border border-stone-200 rounded-xl shadow-lg py-1.5 text-xs"
             trigger={(menuTrigger) => (
-              <Tooltip content="Export Dialogue Map">
+              <Tooltip content="Export Dialogue Map" label>
                 <button
                   type="button"
                   {...menuTrigger}
                   disabled={!session}
-                  className="cursor-pointer disabled:cursor-not-allowed inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white border border-stone-200 text-stone-700 hover:bg-stone-50 transition disabled:opacity-50"
+                  className="cursor-pointer disabled:cursor-not-allowed p-1.5 rounded-lg bg-white border border-stone-200 text-stone-600 hover:bg-stone-50 hover:text-stone-900 transition disabled:opacity-50"
                 >
-                  <Download className="w-3.5 h-3.5 text-stone-500" />
-                  <span className="sr-only xl:not-sr-only">Export</span>
+                  <Download className="w-4 h-4" />
                 </button>
               </Tooltip>
             )}
