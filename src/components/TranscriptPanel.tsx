@@ -342,14 +342,14 @@ export function TranscriptPanel({
             <Tooltip
               content={
                 llmEnabled
-                  ? "Use the configured LLM to merge split sentences and fix obvious speaker diarization glitches"
-                  : "Enable an LLM model in Settings to use Fix transcript"
+                  ? "Merge consecutive speaker lines and use the LLM to fix obvious speaker diarization glitches"
+                  : "Merge consecutive lines from the same speaker (enable an LLM in Settings to also fix diarization glitches)"
               }
             >
               <span className="inline-flex">
                 <button
                   type="button"
-                  disabled={!llmEnabled || fixingTranscript || isTranscribing || mapperBusy}
+                  disabled={fixingTranscript || isTranscribing || mapperBusy}
                   onClick={onFixTranscript}
                   className="cursor-pointer disabled:cursor-not-allowed inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-stone-200 bg-white text-[11px] font-medium text-stone-700 hover:bg-stone-100 hover:text-stone-900 transition disabled:opacity-45"
                 >

@@ -14,6 +14,7 @@ import {
   detectInitialConfig,
   DialogueMapperEngine,
   discoverLocalModels,
+  mergeConsecutiveSpeakerTurns,
 } from "../server/lib/mapper";
 import { detectMapperPreset, isLocalHttpUrl } from "../shared/mapper-options";
 import {
@@ -975,10 +976,41 @@ describe("parseTranscript", () => {
     expect(node.turnIds).toEqual([t1.id]);
     expect(node.speakerIds).toEqual([t1.speakerId]);
 
-    // Heuristic mode rejects fixTranscript cleanly
+    // Even in heuristic mode (no LLM), fixTranscript deterministically merges consecutive same-speaker fragments
+    const store2 = createIsolatedStore();
+    const s2 = store2.createSession({ title: "Same-speaker fragments" });
+    const fragTurns = store2.appendTurns(s2.id, [
+      { speakerChannel: 1, text: "like", startSec: 113, endSec: 113.6, source: "file" },
+      { speakerChannel: 1, text: "it's uh", startSec: 129.8, endSec: 130.8, source: "file" },
+      { speakerChannel: 1, text: "wild", startSec: 133.5, endSec: 134, source: "file" },
+      { speakerChannel: 1, text: "yeah, yeah. It's", startSec: 137.3, endSec: 141, source: "file" },
+      { speakerChannel: 1, text: "been so hard.", startSec: 146.5, endSec: 148, source: "file" },
+      { speakerChannel: 2, text: "It's been", startSec: 150.8, endSec: 151.7, source: "file" },
+      { speakerChannel: 1, text: "so hard to juggle all of this for so", startSec: 152, endSec: 161.6, source: "file" },
+      { speakerChannel: 2, text: "long.", startSec: 161.9, endSec: 166.8, source: "file" },
+    ]);
+
     const { mapper } = createIsolatedMapper({ DIALOGGER_LLM_PROVIDER: "heuristic" });
     expect(mapper.canRunLLM()).toBe(false);
-    await expect(mapper.fixTranscript(applied.session)).rejects.toThrow(/requires an LLM/i);
+    const heuristicFix = await mapper.fixTranscript(store2.getSession(s2.id)!);
+    // All 5 consecutive speaker_1 turns merge into 1 box
+    expect(heuristicFix.groups[0].turnIds).toHaveLength(5);
+    expect(heuristicFix.groups[0].text).toBe("like it's uh wild yeah, yeah. It's been so hard.");
+
+    // And when the LLM reassigns the two misattributed speaker_2 fragments to speaker_1, all 8 merge into 1!
+    const reassignments = new Map([
+      [fragTurns[5].id, "speaker_1"],
+      [fragTurns[7].id, "speaker_1"],
+    ]);
+    const fullMerged = mergeConsecutiveSpeakerTurns(
+      store2.getSession(s2.id)!.turns,
+      reassignments,
+      new Set(["speaker_1", "speaker_2"])
+    );
+    expect(fullMerged).toHaveLength(1);
+    expect(fullMerged[0].text).toBe(
+      "like it's uh wild yeah, yeah. It's been so hard. It's been so hard to juggle all of this for so long."
+    );
   });
 });
 

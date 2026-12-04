@@ -58,12 +58,6 @@ export default defineHandler(async (event) => {
   const session = getSessionParam(event);
   if (!session) return fail(404, "Session not found");
 
-  if (!dialogueMapper.canRunLLM()) {
-    return fail(
-      400,
-      "Fix transcript requires an LLM model. Enable LLM Model in Settings first."
-    );
-  }
   if (session.turns.length < 2) {
     return fail(400, "Need at least 2 transcript turns to merge or fix.");
   }

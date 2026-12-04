@@ -82,16 +82,57 @@ export interface TranscriptFixGroup {
 
 const TranscriptFixResponseSchema = z.object({
   summary: z.string().optional(),
-  groups: z
+  reassignments: z
     .array(
       z.object({
-        turnIds: z.array(z.string().min(1)).min(1),
-        speakerId: z.string().min(1).optional(),
-        text: z.string().min(1).optional(),
+        turnId: z.string().min(1),
+        speakerId: z.string().min(1),
       })
     )
     .default([]),
 });
+
+function joinTurnTexts(texts: string[]): string {
+  return texts
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .join(" ")
+    .replace(/\s+([,.;:!?])/g, "$1")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+/**
+ * Applies optional speaker reassignments and deterministically merges every run
+ * of consecutive turns sharing the same speakerId into one formatted turn group.
+ */
+export function mergeConsecutiveSpeakerTurns(
+  turns: TranscriptTurn[],
+  reassignments: ReadonlyMap<string, string> = new Map(),
+  validSpeakerIds?: ReadonlySet<string>
+): TranscriptFixGroup[] {
+  const groups: TranscriptFixGroup[] = [];
+  for (const turn of turns) {
+    const proposed = reassignments.get(turn.id);
+    const speakerId =
+      proposed && (!validSpeakerIds || validSpeakerIds.has(proposed))
+        ? proposed
+        : turn.speakerId;
+
+    const prev = groups[groups.length - 1];
+    if (prev && prev.speakerId === speakerId) {
+      prev.turnIds.push(turn.id);
+      prev.text = joinTurnTexts([prev.text ?? "", turn.text]);
+    } else {
+      groups.push({
+        turnIds: [turn.id],
+        speakerId,
+        text: turn.text.trim(),
+      });
+    }
+  }
+  return groups;
+}
 
 export interface RuntimeMapperConfig {
   mode: "llm" | "heuristic" | "agent-only";
@@ -407,8 +448,9 @@ export class DialogueMapperEngine {
   }
 
   /**
-   * Uses the configured LLM to merge split sentences and fix obvious diarization glitches.
-   * Processes long transcripts in sliding windows so cross-boundary splits merge cleanly.
+   * Fixes obvious speaker-diarization glitches via the configured LLM (compact
+   * turnId->speakerId reassignments, no text echoing) and deterministically merges
+   * all consecutive same-speaker turns into clean formatted boxes.
    */
   async fixTranscript(
     session: DialogueSession,
@@ -422,11 +464,6 @@ export class DialogueMapperEngine {
       }) => void;
     }
   ): Promise<{ summary: string; groups: TranscriptFixGroup[]; cancelled?: boolean }> {
-    if (!this.canRunLLM()) {
-      throw new Error(
-        "Fix transcript requires an LLM model. Enable LLM Model in Settings first."
-      );
-    }
     if (session.turns.length < 2) {
       return {
         summary: "Transcript has fewer than 2 turns to merge.",
@@ -438,104 +475,82 @@ export class DialogueMapperEngine {
       };
     }
 
-    const WINDOW_SIZE = 25;
-    const initialTotal = session.turns.length;
-    let workingTurns = [...session.turns];
-    const originMap = new Map<string, string[]>(
-      workingTurns.map((t) => [t.id, [t.id]])
-    );
+    const validSpeakerIds = new Set(session.speakers.map((s) => s.id));
+    const reassignments = new Map<string, string>();
     const summaries: string[] = [];
-
-    let cursor = 0;
-    let processedOriginal = 0;
     let cancelled = false;
-    while (cursor < workingTurns.length) {
-      if (options?.signal?.aborted) {
-        cancelled = true;
-        break;
-      }
-      const slice = workingTurns.slice(cursor, cursor + WINDOW_SIZE);
-      if (slice.length < 2) break;
 
-      const windowOrigCount = slice.reduce(
-        (acc, t) => acc + (originMap.get(t.id)?.length ?? 1),
-        0
-      );
-      const windowStart = Math.min(initialTotal, processedOriginal + 1);
-      const windowEnd = Math.min(initialTotal, processedOriginal + windowOrigCount);
-      options?.onProgress?.({
-        windowStart,
-        windowEnd,
-        total: initialTotal,
-        progress: initialTotal > WINDOW_SIZE ? processedOriginal / initialTotal : undefined,
-      });
+    // Only need the LLM pass when LLM mode is active and multiple speakers exist to disambiguate
+    if (this.canRunLLM() && session.speakers.length >= 2) {
+      const WINDOW_SIZE = 20;
+      const STEP = 18; // 2-turn overlap so cross-boundary diarization glitches are caught
+      const total = session.turns.length;
 
-      const userPrompt = buildTranscriptFixUserPrompt(session, slice);
-      const rawText = await this.callLLM(
-        TRANSCRIPT_FIX_SYSTEM_PROMPT,
-        userPrompt,
-        3200,
-        options?.signal
-      );
-      const parsed = TranscriptFixResponseSchema.parse(
-        JSON.parse(extractJsonObject(rawText))
-      );
-      if (parsed.summary) summaries.push(parsed.summary);
-
-      const sliceById = new Map(slice.map((t) => [t.id, t]));
-      const consumed = new Set<string>();
-      const nextSlice: TranscriptTurn[] = [];
-
-      for (const grp of parsed.groups) {
-        const validIds = grp.turnIds.filter((id) => sliceById.has(id) && !consumed.has(id));
-        if (validIds.length === 0) continue;
-        for (const id of validIds) consumed.add(id);
-
-        const members = validIds.map((id) => sliceById.get(id)!);
-        const first = members[0];
-        const last = members[members.length - 1];
-        const mergedOriginIds = members.flatMap((m) => originMap.get(m.id) ?? [m.id]);
-        originMap.set(first.id, mergedOriginIds);
-
-        nextSlice.push({
-          ...first,
-          speakerId: grp.speakerId || first.speakerId,
-          text: grp.text?.trim() || members.map((m) => m.text).join(" "),
-          endSec: Math.max(...members.map((m) => m.endSec), last.endSec),
-        });
-      }
-
-      // Preserve any turn IDs the model omitted so content is never dropped
-      for (const t of slice) {
-        if (!consumed.has(t.id)) {
-          nextSlice.push(t);
+      for (let i = 0; i < total; i += STEP) {
+        if (options?.signal?.aborted) {
+          cancelled = true;
+          break;
         }
+        const slice = session.turns.slice(i, i + WINDOW_SIZE);
+        if (slice.length < 2) break;
+
+        // Skip windows that only have 1 speaker — nothing for diarization to disambiguate
+        const windowSpeakers = new Set(
+          slice.map((t) => reassignments.get(t.id) ?? t.speakerId)
+        );
+        if (windowSpeakers.size < 2) {
+          if (i + WINDOW_SIZE >= total) break;
+          continue;
+        }
+
+        const windowStart = i + 1;
+        const windowEnd = Math.min(total, i + slice.length);
+        options?.onProgress?.({
+          windowStart,
+          windowEnd,
+          total,
+          progress: total > WINDOW_SIZE ? i / total : undefined,
+        });
+
+        // Feed already-applied reassignments into overlapping context turns
+        const contextSlice = slice.map((t) => {
+          const reassigned = reassignments.get(t.id);
+          return reassigned ? { ...t, speakerId: reassigned } : t;
+        });
+
+        const userPrompt = buildTranscriptFixUserPrompt(session, contextSlice);
+        const rawText = await this.callLLM(
+          TRANSCRIPT_FIX_SYSTEM_PROMPT,
+          userPrompt,
+          1200,
+          options?.signal
+        );
+        const parsed = TranscriptFixResponseSchema.parse(
+          JSON.parse(extractJsonObject(rawText))
+        );
+        if (parsed.summary) summaries.push(parsed.summary);
+
+        const sliceIds = new Set(slice.map((t) => t.id));
+        for (const r of parsed.reassignments) {
+          if (sliceIds.has(r.turnId) && validSpeakerIds.has(r.speakerId)) {
+            reassignments.set(r.turnId, r.speakerId);
+          }
+        }
+
+        if (i + WINDOW_SIZE >= total) break;
       }
-
-      const before = workingTurns.slice(0, cursor);
-      const after = workingTurns.slice(cursor + slice.length);
-      workingTurns = [...before, ...nextSlice, ...after];
-
-      if (after.length === 0) break;
-      // Overlap by 1 turn so a split across window boundaries can merge in the next pass
-      const advancedTurns = nextSlice.slice(0, Math.max(1, nextSlice.length - 1));
-      processedOriginal += advancedTurns.reduce(
-        (acc, t) => acc + (originMap.get(t.id)?.length ?? 1),
-        0
-      );
-      cursor = before.length + Math.max(1, nextSlice.length - 1);
     }
 
-    const groups: TranscriptFixGroup[] = workingTurns.map((t) => ({
-      turnIds: originMap.get(t.id) ?? [t.id],
-      speakerId: t.speakerId,
-      text: t.text,
-    }));
+    const groups = mergeConsecutiveSpeakerTurns(
+      session.turns,
+      reassignments,
+      validSpeakerIds
+    );
 
     return {
       summary:
         summaries[summaries.length - 1] ||
-        `Cleaned transcript via ${this.config.provider}:${this.config.model}`,
+        `Merged consecutive speaker turns${reassignments.size > 0 ? ` and fixed ${reassignments.size} speaker attribution(s)` : ""}`,
       groups,
       ...(cancelled ? { cancelled: true } : {}),
     };

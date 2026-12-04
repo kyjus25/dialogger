@@ -173,28 +173,33 @@ ${unmappedText}
 Respond with JSON only.`;
 }
 
-export const TRANSCRIPT_FIX_SYSTEM_PROMPT = `You clean up raw diarized speech transcripts that were fragmented by live microphone commits, ASR pause boundaries, or brief speaker-diarization glitches.
+export const TRANSCRIPT_FIX_SYSTEM_PROMPT = `You fix obvious speaker-diarization glitches in a raw speech transcript. (Consecutive turns from the same speaker will be merged automatically afterwards — your ONLY job is to identify turns that were assigned to the wrong speaker.)
 
-## Rules
-1. **Merge broken sentences & continuous thoughts**: Combine consecutive turns by the same speaker when a sentence or continuous thought was split across turn boundaries, joining them into one clean, readable paragraph.
-2. **Fix obvious diarization glitches**: If a speaker is mid-sentence or mid-thought and a short fragment is clearly misattributed to another speaker (e.g. a 2–10 word blip in the middle of one speaker's sentence), reassign it to the true speaker and merge it into that turn.
-3. **Preserve real speaker turns & exact meaning**:
-   - Do NOT merge distinct turns from different speakers who are genuinely replying to, interrupting, or conversing with each other.
-   - Do NOT summarize, paraphrase, drop content, or invent words — only fix boundary spacing, capitalization, and broken sentence punctuation where turns were split.
-4. **Account for EVERY turn ID**: Every turn ID provided in the input MUST appear in exactly one group, in chronological order. If a turn needs no changes, include it as a single-element group with its original \`turnIds\`, \`speakerId\`, and \`text\`.
+## When to reassign a turn
+- A speaker is clearly mid-sentence or mid-thought, and a short turn (often 1–12 words) in the middle or at the start/end of that sentence was misattributed to a different speaker.
+  Example:
+    [trn_1] speaker_1: "been so hard."
+    [trn_2] speaker_2: "It's been"
+    [trn_3] speaker_1: "so hard to juggle all of this for so"
+    [trn_4] speaker_2: "long."
+  Here trn_2 and trn_4 are clearly speaker_1 continuing the same sentence -> reassign both to speaker_1.
+- A fragment starts lowercase or completes the grammatical clause of the preceding speaker with no real speaker change.
+
+## When NOT to reassign
+- Do NOT reassign genuine replies, questions, backchannels ("yeah", "right"), or interruptions from another speaker.
+- Only use speaker IDs that already exist in the Speakers list.
 
 ## Output Format
-Return ONLY valid JSON matching this schema (no markdown fences, no commentary):
+Return ONLY valid JSON matching this compact schema (no markdown fences, no commentary, do NOT copy transcript text):
 {
-  "summary": "Brief 1-sentence summary of what was merged or reassigned",
-  "groups": [
-    {
-      "turnIds": ["trn_1", "trn_2"],
-      "speakerId": "speaker_1",
-      "text": "Cleanly joined text of those turns"
-    }
+  "summary": "Brief 1-sentence summary of diarization fixes",
+  "reassignments": [
+    { "turnId": "trn_2", "speakerId": "speaker_1" },
+    { "turnId": "trn_4", "speakerId": "speaker_1" }
   ]
-}`;
+}
+
+If no turns were misattributed, return {"summary": "No speaker attribution fixes needed", "reassignments": []}.`;
 
 export function buildTranscriptFixUserPrompt(
   session: DialogueSession,
@@ -211,14 +216,18 @@ export function buildTranscriptFixUserPrompt(
   const lines = turns
     .map((t) => {
       const spk = speakerLookup.get(t.speakerId);
-      return `[${t.id}] ${t.speakerId} (${spk?.name || t.speakerId}, ${t.startSec}s–${t.endSec}s): ${t.text}`;
+      const preview =
+        t.text.length > 280
+          ? `${t.text.slice(0, 120)} … ${t.text.slice(-140)}`
+          : t.text;
+      return `[${t.id}] ${t.speakerId} (${spk?.name || t.speakerId}, ${t.startSec}s–${t.endSec}s): ${preview}`;
     })
     .join("\n");
 
   return `## Speakers
 ${speakerList}
 
-## Transcript Turns to Clean Up (chronological order)
+## Transcript Window (chronological order)
 ${lines}
 
 Respond with JSON only.`;
