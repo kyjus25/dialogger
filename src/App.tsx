@@ -48,6 +48,7 @@ interface SessionLiveState {
   speechStageStartedAt?: number;
   mapperBusy?: boolean;
   mapperMessage?: string;
+  mapperProgress?: number;
 }
 
 export function App() {
@@ -131,6 +132,7 @@ export function App() {
   const speechStageStartedAt = activeLive?.speechStageStartedAt;
   const mapperBusy = activeLive?.mapperBusy ?? false;
   const mapperMessage = activeLive?.mapperMessage;
+  const mapperProgress = activeLive?.mapperProgress;
 
   const pushInbox = useCallback(
     (input: { severity: InboxSeverity; source: string; message: string }) => {
@@ -278,6 +280,7 @@ export function App() {
           patchSessionLive(sessionId, {
             mapperBusy: evt.status === "analyzing",
             mapperMessage: evt.status === "analyzing" ? evt.message : undefined,
+            mapperProgress: evt.status === "analyzing" ? evt.progress : undefined,
           });
           if (evt.status === "error" && evt.message) {
             pushInbox({ severity: "error", source: "Mapper", message: evt.message });
@@ -599,10 +602,11 @@ export function App() {
         cacheSession(renamed);
       }
 
+      // Import turns first with autoMap=false so the full transcript renders before mapping begins
       const res = await api.importTranscript(targetSession.id, {
         text,
         filename: file.name,
-        autoMap: targetSession.autoMap,
+        autoMap: false,
       });
       cacheSession(res.session);
       await invalidateSessions();
@@ -611,6 +615,14 @@ export function App() {
         source: "Transcript",
         message: `Imported ${res.added.length} turn${res.added.length === 1 ? "" : "s"} from ${file.name}.`,
       });
+
+      if (targetSession.autoMap && res.added.length > 0) {
+        // Let the browser paint the transcript panel before kicking off progressive mapping
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+        );
+        await api.analyzeMap(targetSession.id, false, true);
+      }
     } catch (err) {
       reportError("Transcript", err);
     }
@@ -859,6 +871,7 @@ export function App() {
           speechElapsedSec={speechElapsedSec}
           mapperBusy={mapperBusy}
           mapperMessage={mapperMessage}
+          mapperProgress={mapperProgress}
           onSelectSession={(id) => void handleSelectSession(id)}
           onCreateSession={() => void handleCreateSession()}
           onDeleteSession={(id) => void handleDeleteSession(id)}
@@ -952,7 +965,7 @@ export function App() {
                 }
                 onAnalyzeUnmapped={() =>
                   void api
-                    .analyzeMap(session.id, false)
+                    .analyzeMap(session.id, false, true)
                     .catch((err) => reportError("Mapper", err))
                 }
                 onDropAudioFile={(f) => void handleUploadAudio(f)}

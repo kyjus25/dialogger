@@ -44,6 +44,7 @@ interface TopBarProps {
   speechElapsedSec?: number;
   mapperBusy: boolean;
   mapperMessage?: string;
+  mapperProgress?: number;
   onSelectSession: (id: string) => void;
   onCreateSession: () => void;
   onDeleteSession: (id: string) => void;
@@ -73,6 +74,7 @@ export function TopBar({
   speechElapsedSec,
   mapperBusy,
   mapperMessage,
+  mapperProgress,
   onSelectSession,
   onCreateSession,
   onDeleteSession,
@@ -177,20 +179,21 @@ export function TopBar({
 
         {/* Live Status Pill (visible on all screens; shows determinate or indeterminate progress) */}
         {(isListening || isTranscribing || isDemoRunning || mapperBusy) && (() => {
-          const showingMapper = Boolean(mapperBusy && mapperMessage);
+          const showingMapper = mapperBusy;
           const statusLabel = showingMapper
-            ? mapperMessage!
+            ? mapperMessage || "Mapping…"
             : speechMessage ||
               (isListening
                 ? "Listening…"
                 : isDemoRunning
                   ? "Live demo…"
                   : "Transcribing…");
+          const activeProgress = showingMapper ? mapperProgress : speechProgress;
           const determinatePct =
-            !showingMapper && speechProgress !== undefined
-              ? Math.min(100, Math.max(0, Math.round(speechProgress * 100)))
+            activeProgress !== undefined
+              ? Math.min(100, Math.max(0, Math.round(activeProgress * 100)))
               : null;
-          const showProgressBar = determinatePct !== null || isTranscribing;
+          const showProgressBar = determinatePct !== null || isTranscribing || mapperBusy;
 
           return (
             <div className="flex flex-col gap-1 px-2.5 py-1 rounded-xl bg-stone-100 border border-stone-200 text-xs text-stone-700">
@@ -219,8 +222,8 @@ export function TopBar({
                       {formatTime(speechElapsedSec!)}
                     </span>
                   )}
-                {isTranscribing && (
-                  <Tooltip content="Stop processing audio and keep everything mapped so far">
+                {(isTranscribing || mapperBusy) && (
+                  <Tooltip content="Stop processing and keep everything mapped so far">
                     <button
                       type="button"
                       onClick={onStopTranscribing}

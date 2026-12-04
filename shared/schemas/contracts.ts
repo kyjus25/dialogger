@@ -383,6 +383,10 @@ export const MapAnalyzeRequestSchema = named(
   "MapAnalyzeRequest",
   z.object({
     remapAll: z.boolean().optional().describe("Clear the map first and remap every turn"),
+    chunked: z
+      .boolean()
+      .optional()
+      .describe("Map unmapped turns progressively in background chunks with SSE progress"),
   })
 );
 export type MapAnalyzeRequest = z.infer<typeof MapAnalyzeRequestSchema>;

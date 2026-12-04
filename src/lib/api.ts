@@ -181,8 +181,8 @@ export const api = {
     return req(sessionUrl(sessionId, "/map/ops"), json("POST", batch));
   },
 
-  analyzeMap(sessionId: string, remapAll = false): Promise<SessionResponse> {
-    return req(sessionUrl(sessionId, "/map/analyze"), json("POST", { remapAll }));
+  analyzeMap(sessionId: string, remapAll = false, chunked = false): Promise<SessionResponse> {
+    return req(sessionUrl(sessionId, "/map/analyze"), json("POST", { remapAll, chunked }));
   },
 
   resetMap(sessionId: string): Promise<SessionResponse> {

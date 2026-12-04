@@ -1300,6 +1300,21 @@ describe("SessionSSEEventSchema speech.status progress", () => {
         progress: -0.1,
       }).success
     ).toBe(false);
+    expect(
+      SessionSSEEventSchema.safeParse({
+        type: "mapper.status",
+        status: "analyzing",
+        message: "Mapping turns 1–4 of 12…",
+        progress: 0.25,
+      }).success
+    ).toBe(true);
+    expect(
+      SessionSSEEventSchema.safeParse({
+        type: "mapper.status",
+        status: "analyzing",
+        progress: 1.5,
+      }).success
+    ).toBe(false);
   });
 });
 

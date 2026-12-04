@@ -79,9 +79,12 @@ export default defineHandler(async (event) => {
   if (shouldAutoMap && added.length > 0) {
     const ctrl = startTranscribeJob(session.id);
     const turnIds = added.map((t) => t.id);
-    void mapAddedTurnsInChunks(session.id, ctrl, turnIds)
-      .catch((err) => console.error("[transcript] background auto-map failed:", err))
-      .finally(() => finishTranscribeJob(session.id, ctrl));
+    // Yield so the 201 response (with the freshly added turns) flushes before mapping starts
+    setTimeout(() => {
+      void mapAddedTurnsInChunks(session.id, ctrl, turnIds)
+        .catch((err) => console.error("[transcript] background auto-map failed:", err))
+        .finally(() => finishTranscribeJob(session.id, ctrl));
+    }, 0);
   }
 
   return json(201, {
