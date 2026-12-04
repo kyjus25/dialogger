@@ -10,7 +10,8 @@ import {
   wordsToDiarizedTurns,
 } from "../server/lib/speech";
 import { createDiarizationWindowContext, SessionStore } from "../server/lib/store";
-import { DialogueMapperEngine } from "../server/lib/mapper";
+import { DialogueMapperEngine, discoverLocalModels } from "../server/lib/mapper";
+import { detectMapperPreset, isLocalHttpUrl } from "../shared/mapper-options";
 import {
   buildMappingUserPrompt,
   CONKLIN_DIALOGUE_MAPPING_SYSTEM_PROMPT,
@@ -616,6 +617,70 @@ describe("DialogueMapperEngine credential binding (S1)", () => {
       baseUrl: "https://api.openai.com.attacker.invalid/v1",
     });
     expect(mapper.getPublicConfig().hasApiKey).toBe(false);
+  });
+});
+
+describe("Mapper presets & local model discovery", () => {
+  it("detects presets and guards local HTTP URLs", () => {
+    expect(detectMapperPreset("claude-cli", "local://claude-cli")).toBe("claude-cli");
+    expect(detectMapperPreset("codex-cli", "local://codex-cli")).toBe("codex-cli");
+    expect(detectMapperPreset("anthropic", "https://api.anthropic.com/v1")).toBe("anthropic");
+    expect(detectMapperPreset("openai-compatible", "http://localhost:11434/v1")).toBe("ollama");
+    expect(detectMapperPreset("openai-compatible", "http://127.0.0.1:1234/v1")).toBe("lm-studio");
+    expect(detectMapperPreset("openai-compatible", "https://api.openai.com/v1")).toBe("openai");
+    expect(detectMapperPreset("openai-compatible", "https://api.x.ai/v1")).toBe("xai");
+    expect(detectMapperPreset("openai-compatible", "http://localhost:8080/v1")).toBe("custom");
+
+    expect(isLocalHttpUrl("http://localhost:11434/v1")).toBe(true);
+    expect(isLocalHttpUrl("http://127.0.0.1:1234/v1")).toBe(true);
+    expect(isLocalHttpUrl("http://host.docker.internal:11434/v1")).toBe(true);
+    expect(isLocalHttpUrl("https://api.openai.com/v1")).toBe(false);
+    expect(isLocalHttpUrl("http://localhost.evil.invalid:11434/v1")).toBe(false);
+    expect(isLocalHttpUrl("http://user:pass@localhost:11434/v1")).toBe(false);
+  });
+
+  it("discovers models from OpenAI-compatible /v1/models and falls back to Ollama /api/tags", async () => {
+    const lmStudioFetch = (async (url: string | URL | Request) => {
+      expect(String(url)).toBe("http://localhost:1234/v1/models");
+      return Response.json({
+        data: [{ id: "qwen/qwen3-8b" }, { id: "gemma-3-4b" }, { id: "qwen/qwen3-8b" }],
+      });
+    }) as typeof fetch;
+
+    const lmRes = await discoverLocalModels("http://localhost:1234/v1", lmStudioFetch);
+    expect(lmRes).toEqual({
+      reachable: true,
+      models: ["gemma-3-4b", "qwen/qwen3-8b"],
+    });
+
+    const calledUrls: string[] = [];
+    const ollamaFallbackFetch = (async (url: string | URL | Request) => {
+      const s = String(url);
+      calledUrls.push(s);
+      if (s.endsWith("/models")) return new Response("not found", { status: 404 });
+      return Response.json({
+        models: [{ name: "llama3.2:latest" }, { name: "qwen3:8b" }],
+      });
+    }) as typeof fetch;
+
+    const ollamaRes = await discoverLocalModels("http://localhost:11434", ollamaFallbackFetch);
+    expect(calledUrls).toEqual([
+      "http://localhost:11434/models",
+      "http://localhost:11434/api/tags",
+    ]);
+    expect(ollamaRes).toEqual({
+      reachable: true,
+      models: ["llama3.2:latest", "qwen3:8b"],
+    });
+
+    // Refuses non-local URLs without making any network call
+    let fetched = false;
+    const remoteRes = await discoverLocalModels("https://api.openai.com/v1", (async () => {
+      fetched = true;
+      return Response.json({});
+    }) as typeof fetch);
+    expect(fetched).toBe(false);
+    expect(remoteRes.reachable).toBe(false);
   });
 });
 

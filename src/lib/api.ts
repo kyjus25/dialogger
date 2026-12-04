@@ -6,6 +6,7 @@ import type {
   DemoStartResponse,
   ErrorResponse,
   JobStartedResponse,
+  LocalModelsResponse,
   LoginResponse,
   MapperConfigUpdate,
   SessionInput,
@@ -201,6 +202,10 @@ export const api = {
 
   updateMapperConfig(patch: MapperConfigUpdate): Promise<MapperConfigInfo> {
     return req("/api/mapper/config", json("PATCH", patch));
+  },
+
+  listLocalMapperModels(baseUrl: string): Promise<LocalModelsResponse> {
+    return req(`/api/mapper/models?baseUrl=${encodeURIComponent(baseUrl)}`);
   },
 
   listVoices(): Promise<VoiceListResponse> {

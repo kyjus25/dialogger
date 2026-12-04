@@ -108,6 +108,17 @@ export const MapperConfigUpdateSchema = named(
 );
 export type MapperConfigUpdate = z.infer<typeof MapperConfigUpdateSchema>;
 
+export const LocalModelsResponseSchema = named(
+  "LocalModelsResponse",
+  z.object({
+    reachable: z.boolean(),
+    models: z.array(z.string()),
+    error: z.string().optional(),
+  }),
+  "Models discovered from a local OpenAI-compatible or Ollama server."
+);
+export type LocalModelsResponse = z.infer<typeof LocalModelsResponseSchema>;
+
 export const ConklinPromptResponseSchema = named(
   "ConklinPromptResponse",
   z.object({

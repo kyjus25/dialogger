@@ -9,7 +9,9 @@ import {
   type IBISOpBatch,
   type TranscriptTurn,
 } from "../../shared/schemas/models";
+import type { LocalModelsResponse } from "../../shared/schemas/contracts";
 import type { MapperConfigInfo } from "../../shared/schemas/events";
+import { isLocalHttpUrl } from "../../shared/mapper-options";
 import {
   CONKLIN_DIALOGUE_MAPPING_SYSTEM_PROMPT,
   buildMappingUserPrompt,
@@ -642,19 +644,77 @@ export class DialogueMapperEngine {
   }
 }
 
-function isLocalHttpUrl(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-    return (
-      parsed.hostname === "localhost" ||
-      parsed.hostname === "127.0.0.1" ||
-      parsed.hostname === "::1" ||
-      parsed.hostname === "[::1]"
-    );
-  } catch {
-    return false;
+function extractModelIds(payload: unknown): string[] {
+  if (!payload || typeof payload !== "object") return [];
+  const obj = payload as {
+    data?: Array<{ id?: unknown }>;
+    models?: Array<{ name?: unknown; model?: unknown }>;
+  };
+  const names = new Set<string>();
+  if (Array.isArray(obj.data)) {
+    for (const item of obj.data) {
+      if (typeof item?.id === "string" && item.id.trim()) {
+        names.add(item.id.trim());
+      }
+    }
   }
+  if (Array.isArray(obj.models)) {
+    for (const item of obj.models) {
+      const candidate =
+        typeof item?.name === "string"
+          ? item.name
+          : typeof item?.model === "string"
+            ? item.model
+            : "";
+      if (candidate.trim()) names.add(candidate.trim());
+    }
+  }
+  return Array.from(names).sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * Probes a local OpenAI-compatible or Ollama server for installed models.
+ * Only allows local HTTP(S) hosts to prevent SSRF against non-local destinations.
+ */
+export async function discoverLocalModels(
+  baseUrl: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<LocalModelsResponse> {
+  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  if (!isLocalHttpUrl(trimmed)) {
+    return {
+      reachable: false,
+      models: [],
+      error: "Only local endpoints (localhost / 127.0.0.1 / host.docker.internal) can be probed.",
+    };
+  }
+
+  const origin = new URL(trimmed).origin;
+  const candidates = [`${trimmed}/models`, `${origin}/api/tags`];
+  let lastError = "Could not reach local server";
+
+  for (const url of candidates) {
+    try {
+      const res = await fetchImpl(url, {
+        method: "GET",
+        headers: { accept: "application/json" },
+        signal: AbortSignal.timeout(2500),
+      });
+      if (!res.ok) {
+        lastError = `HTTP ${res.status} from ${new URL(url).pathname}`;
+        continue;
+      }
+      const data = await res.json();
+      return { reachable: true, models: extractModelIds(data) };
+    } catch (err) {
+      lastError =
+        err instanceof Error && err.name === "TimeoutError"
+          ? "Timed out waiting for local server"
+          : "Local server not running or unreachable";
+    }
+  }
+
+  return { reachable: false, models: [], error: lastError };
 }
 
 function resolveEnvKeyForDestination(
