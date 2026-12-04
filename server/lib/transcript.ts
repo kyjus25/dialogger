@@ -70,7 +70,8 @@ function normalizeSpeakerName(raw: string): string | null {
     .replace(/\s+/g, " ")
     .trim();
   if (!clean || clean.length > 40) return null;
-  if (!/^[A-Za-z]/.test(clean)) return null;
+  // Require uppercase start (or generic "speaker N") so lowercase prose before colons isn't misread as a speaker
+  if (!/^[A-Z]/.test(clean) && !/^speaker\s+\d+$/i.test(clean)) return null;
   if (/^\d+$/.test(clean)) return null;
   if (clean.split(/\s+/).length > 4) return null;
   if (NON_SPEAKER_PREFIXES.has(clean.toLowerCase())) return null;
@@ -322,12 +323,14 @@ function parsePlainOrMarkdownTranscript(input: string): RawCue[] {
   const cues: RawCue[] = [];
   let pendingHeader: { speakerName?: string; startSec?: number } | null = null;
   let lastStructured = false;
+  let canMergePrev = false;
 
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i].trim();
     if (!rawLine) {
       pendingHeader = null;
       lastStructured = false;
+      canMergePrev = false;
       continue;
     }
 
@@ -335,6 +338,7 @@ function parsePlainOrMarkdownTranscript(input: string): RawCue[] {
     if (/^#{1,6}\s+/.test(rawLine) || /^[-*_]{3,}$/.test(rawLine)) {
       pendingHeader = null;
       lastStructured = false;
+      canMergePrev = false;
       continue;
     }
 
@@ -350,6 +354,7 @@ function parsePlainOrMarkdownTranscript(input: string): RawCue[] {
       });
       pendingHeader = null;
       lastStructured = true;
+      canMergePrev = Boolean(speakerName);
       continue;
     }
 
@@ -361,6 +366,7 @@ function parsePlainOrMarkdownTranscript(input: string): RawCue[] {
       if (speakerName && startSec !== undefined) {
         pendingHeader = { speakerName, startSec };
         lastStructured = false;
+        canMergePrev = false;
         continue;
       }
     }
@@ -371,6 +377,7 @@ function parsePlainOrMarkdownTranscript(input: string): RawCue[] {
       if (speakerName && startSec !== undefined) {
         pendingHeader = { speakerName, startSec };
         lastStructured = false;
+        canMergePrev = false;
         continue;
       }
     }
@@ -381,6 +388,7 @@ function parsePlainOrMarkdownTranscript(input: string): RawCue[] {
         startSec: pendingHeader.startSec,
         text: rawLine,
       });
+      canMergePrev = Boolean(pendingHeader.speakerName);
       pendingHeader = null;
       lastStructured = true;
       continue;
@@ -398,6 +406,7 @@ function parsePlainOrMarkdownTranscript(input: string): RawCue[] {
           text: spkTsColon[4].trim(),
         });
         lastStructured = true;
+        canMergePrev = true;
         continue;
       }
     }
@@ -413,28 +422,38 @@ function parsePlainOrMarkdownTranscript(input: string): RawCue[] {
         if (text) {
           cues.push({ speakerName, startSec, endSec, text });
           lastStructured = true;
+          canMergePrev = Boolean(speakerName);
           continue;
         }
       }
     }
 
-    // 5. `Alice: Text` (no timestamp)
+    // 5. `Alice: Text` (no timestamp; ignore key/stat lines whose value is purely numeric)
     const colonMatch = rawLine.match(/^([^:]{1,40}):\s+(.+)$/);
     if (colonMatch) {
       const speakerName = normalizeSpeakerName(colonMatch[1]);
-      if (speakerName) {
-        cues.push({ speakerName, text: colonMatch[2].trim() });
+      const body = colonMatch[2].trim();
+      if (speakerName && !/^[\d,.$%+-]+$/.test(body)) {
+        cues.push({ speakerName, text: body });
         lastStructured = true;
+        canMergePrev = true;
         continue;
       }
     }
 
-    // 6. Continuation line of a multi-line speaker turn, or standalone unstructured line
-    if (lastStructured && cues.length > 0 && cues[cues.length - 1].speakerName) {
-      cues[cues.length - 1].text = `${cues[cues.length - 1].text} ${rawLine}`;
+    // 6. Continuation line: merge into active turn/paragraph (split at blank lines or ~600 chars)
+    const prev = cues[cues.length - 1];
+    if (
+      canMergePrev &&
+      prev &&
+      ((lastStructured && prev.speakerName) ||
+        (!lastStructured && !prev.speakerName && prev.text.length + 1 + rawLine.length <= 600))
+    ) {
+      prev.text = `${prev.text} ${rawLine}`;
     } else {
       cues.push({ text: rawLine });
       lastStructured = false;
+      canMergePrev = true;
     }
   }
 

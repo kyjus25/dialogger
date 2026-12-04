@@ -43,6 +43,7 @@ function SessionAudioControlsSkeleton() {
 
 const PANEL_CLASS =
   "w-[360px] xl:w-[400px] border-r border-stone-200/90 bg-white flex flex-col shrink-0 relative";
+const TURN_PAGE_SIZE = 100;
 
 /** The transcript panel while its session loads: the real header, with skeleton turns. */
 export function TranscriptPanelSkeleton() {
@@ -138,9 +139,14 @@ export function TranscriptPanel({
   const [manualText, setManualText] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(TURN_PAGE_SIZE);
 
   const listEndRef = useRef<HTMLDivElement>(null);
   const turnRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+
+  useEffect(() => {
+    setVisibleLimit(TURN_PAGE_SIZE);
+  }, [session.id, activeSpeakerFilter]);
 
   useEffect(() => {
     if (!playingTurnId || isTranscribing) return;
@@ -185,6 +191,19 @@ export function TranscriptPanel({
   const visibleTurns = activeSpeakerFilter
     ? session.turns.filter((t) => t.speakerId === activeSpeakerFilter)
     : session.turns;
+
+  // Ensure a highlighted or currently playing turn is within the rendered window
+  useEffect(() => {
+    const targetId = playingTurnId || Array.from(highlightedTurnIds)[0];
+    if (!targetId) return;
+    const idx = visibleTurns.findIndex((t) => t.id === targetId);
+    if (idx >= visibleLimit) {
+      setVisibleLimit(idx + 40);
+    }
+  }, [playingTurnId, highlightedTurnIds, visibleTurns, visibleLimit]);
+
+  const renderedTurns = visibleTurns.slice(0, visibleLimit);
+  const hiddenTurnCount = Math.max(0, visibleTurns.length - renderedTurns.length);
 
   // Map turnId -> linked IBIS node count
   const nodeCountByTurn = new Map<string, number>();
@@ -298,7 +317,7 @@ export function TranscriptPanel({
             Speakers appear automatically as Nemotron 3 Diarization detects voices.
           </p>
         ) : (
-          <div className="flex flex-wrap gap-1.5">
+          <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
             {session.speakers.map((spk) => {
               const isEditing = editingSpeakerId === spk.id;
               const isFiltered = activeSpeakerFilter === spk.id;
@@ -428,7 +447,8 @@ export function TranscriptPanel({
             </p>
           </div>
         ) : (
-          visibleTurns.map((turn) => {
+          <>
+          {renderedTurns.map((turn) => {
             const spk = speakerMap.get(turn.speakerId);
             const isHighlighted = highlightedTurnIds.has(turn.id);
             const isPlayingNow = playingTurnId === turn.id;
@@ -539,7 +559,19 @@ export function TranscriptPanel({
                 </div>
               </div>
             );
-          })
+          })}
+          {hiddenTurnCount > 0 && (
+            <div className="pt-1 pb-2 text-center">
+              <button
+                type="button"
+                onClick={() => setVisibleLimit((n) => n + TURN_PAGE_SIZE)}
+                className="cursor-pointer px-3 py-1.5 rounded-lg border border-stone-200 bg-stone-50 hover:bg-stone-100 text-xs font-medium text-stone-700 transition"
+              >
+                Show {Math.min(TURN_PAGE_SIZE, hiddenTurnCount)} more ({hiddenTurnCount.toLocaleString()} remaining)
+              </button>
+            </div>
+          )}
+          </>
         )}
 
         {/* Active Transcription / Diarization Progress Card */}

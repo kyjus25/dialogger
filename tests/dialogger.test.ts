@@ -836,9 +836,16 @@ describe("parseTranscript", () => {
     expect(res.turns[1].speakerChannel).toBe(2);
     expect(res.turns[3].speakerChannel).toBe(3);
 
-    // Plain text with neither timestamps nor speakers
-    const plain = parseTranscript("First line of notes.\n\nSecond line of notes.", "notes.txt");
+    // Plain text with hard-wrapped lines merges into paragraphs and ignores lowercase/stat colons
+    const plain = parseTranscript(
+      "First wrapped line\ncontinues here.\n\nSecond paragraph with three ways: one, two, three.\nStrength: 14",
+      "notes.txt"
+    );
     expect(plain.turns).toHaveLength(2);
+    expect(plain.turns[0].text).toBe("First wrapped line continues here.");
+    expect(plain.turns[1].text).toBe(
+      "Second paragraph with three ways: one, two, three. Strength: 14"
+    );
     expect(plain.turns.every((t) => t.speakerChannel === 1 && t.speakerName === undefined)).toBe(true);
   });
 
