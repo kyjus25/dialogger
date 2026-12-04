@@ -5,6 +5,7 @@ import type {
   DemoStartRequest,
   DemoStartResponse,
   ErrorResponse,
+  FixTranscriptResponse,
   ImportTranscriptRequest,
   ImportTranscriptResponse,
   JobStartedResponse,
@@ -121,6 +122,10 @@ export const api = {
     body: ImportTranscriptRequest
   ): Promise<ImportTranscriptResponse> {
     return req(sessionUrl(sessionId, "/transcript"), json("POST", body));
+  },
+
+  fixTranscript(sessionId: string): Promise<FixTranscriptResponse> {
+    return req(sessionUrl(sessionId, "/transcript/fix"), { method: "POST" });
   },
 
   updateTurnSpeaker(

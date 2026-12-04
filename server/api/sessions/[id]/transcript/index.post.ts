@@ -2,15 +2,15 @@ import { defineHandler, defineRouteMeta } from "nitro";
 import {
   ImportTranscriptRequestSchema,
   type ImportTranscriptResponse,
-} from "../../../../shared/schemas/contracts";
-import { fail, getSessionParam, json, parseBody } from "../../../lib/http";
+} from "../../../../../shared/schemas/contracts";
+import { fail, getSessionParam, json, parseBody } from "../../../../lib/http";
 import {
   finishTranscribeJob,
   mapAddedTurnsInChunks,
   startTranscribeJob,
-} from "../../../lib/jobs";
-import { sessionStore } from "../../../lib/store";
-import { parseTranscript } from "../../../lib/transcript";
+} from "../../../../lib/jobs";
+import { sessionStore } from "../../../../lib/store";
+import { parseTranscript } from "../../../../lib/transcript";
 
 defineRouteMeta({
   openAPI: {

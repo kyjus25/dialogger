@@ -274,6 +274,20 @@ export const ImportTranscriptResponseSchema = named(
 );
 export type ImportTranscriptResponse = z.infer<typeof ImportTranscriptResponseSchema>;
 
+export const FixTranscriptResponseSchema = named(
+  "FixTranscriptResponse",
+  z.object({
+    beforeCount: z.number().int(),
+    afterCount: z.number().int(),
+    mergedCount: z.number().int(),
+    reassignedCount: z.number().int(),
+    summary: z.string(),
+    session: DialogueSessionSchema,
+  }),
+  "Result of LLM-assisted transcript cleanup (merging split sentences and fixing diarization glitches)."
+);
+export type FixTranscriptResponse = z.infer<typeof FixTranscriptResponseSchema>;
+
 export const UpdateTurnRequestSchema = named(
   "UpdateTurnRequest",
   z.object({

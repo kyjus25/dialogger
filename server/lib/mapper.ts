@@ -20,7 +20,9 @@ import {
 } from "../../shared/mapper-options";
 import {
   CONKLIN_DIALOGUE_MAPPING_SYSTEM_PROMPT,
+  TRANSCRIPT_FIX_SYSTEM_PROMPT,
   buildMappingUserPrompt,
+  buildTranscriptFixUserPrompt,
 } from "./prompt";
 import { z } from "zod";
 
@@ -70,6 +72,25 @@ export type MapperBatch = IBISOpBatch & { fallbackReason?: string };
 const LLMResponseSchema = z.object({
   summary: z.string().optional(),
   ops: z.array(IBISMapOpSchema).default([]),
+});
+
+export interface TranscriptFixGroup {
+  turnIds: string[];
+  speakerId?: string;
+  text?: string;
+}
+
+const TranscriptFixResponseSchema = z.object({
+  summary: z.string().optional(),
+  groups: z
+    .array(
+      z.object({
+        turnIds: z.array(z.string().min(1)).min(1),
+        speakerId: z.string().min(1).optional(),
+        text: z.string().min(1).optional(),
+      })
+    )
+    .default([]),
 });
 
 export interface RuntimeMapperConfig {
@@ -335,6 +356,16 @@ export class DialogueMapperEngine {
     return this.getPublicConfig();
   }
 
+  canRunLLM(): boolean {
+    if (this.config.mode !== "llm" || this.config.provider === "heuristic") {
+      return false;
+    }
+    const isCli =
+      this.config.provider === "claude-cli" ||
+      this.config.provider === "codex-cli";
+    return isCli || Boolean(this.config.apiKey) || isLocalHttpUrl(this.config.baseUrl);
+  }
+
   async analyzeTurns(
     session: DialogueSession,
     turns: TranscriptTurn[]
@@ -357,38 +388,124 @@ export class DialogueMapperEngine {
       };
     }
 
-    if (this.config.mode === "llm" && this.config.provider !== "heuristic") {
-      const isCli =
-        this.config.provider === "claude-cli" ||
-        this.config.provider === "codex-cli";
-      const isLocalHttp = isLocalHttpUrl(this.config.baseUrl);
-
-      if (isCli || this.config.apiKey || isLocalHttp) {
-        try {
-          return await this.runLLMMapper(session, turns);
-        } catch (err) {
-          const reason = err instanceof Error ? err.message : String(err);
-          console.warn(
-            `[mapper] ${this.config.provider} (${this.config.model}) failed, falling back to heuristic mapper: ${reason}`
-          );
-          return {
-            ...this.runHeuristicMapper(session, turns),
-            fallbackReason: `${reason.replace(/\.?\s*$/, ".")} Mapped with the built-in heuristic instead.`,
-          };
-        }
+    if (this.canRunLLM()) {
+      try {
+        return await this.runLLMMapper(session, turns);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[mapper] ${this.config.provider} (${this.config.model}) failed, falling back to heuristic mapper: ${reason}`
+        );
+        return {
+          ...this.runHeuristicMapper(session, turns),
+          fallbackReason: `${reason.replace(/\.?\s*$/, ".")} Mapped with the built-in heuristic instead.`,
+        };
       }
     }
 
     return this.runHeuristicMapper(session, turns);
   }
 
-  private async runLLMMapper(
-    session: DialogueSession,
-    turns: TranscriptTurn[]
-  ): Promise<IBISOpBatch> {
-    const userPrompt = buildMappingUserPrompt(session, turns);
-    let rawText = "";
+  /**
+   * Uses the configured LLM to merge split sentences and fix obvious diarization glitches.
+   * Processes long transcripts in sliding windows so cross-boundary splits merge cleanly.
+   */
+  async fixTranscript(
+    session: DialogueSession
+  ): Promise<{ summary: string; groups: TranscriptFixGroup[] }> {
+    if (!this.canRunLLM()) {
+      throw new Error(
+        "Fix transcript requires an LLM model. Enable LLM Model in Settings first."
+      );
+    }
+    if (session.turns.length < 2) {
+      return {
+        summary: "Transcript has fewer than 2 turns to merge.",
+        groups: session.turns.map((t) => ({
+          turnIds: [t.id],
+          speakerId: t.speakerId,
+          text: t.text,
+        })),
+      };
+    }
 
+    const WINDOW_SIZE = 25;
+    let workingTurns = [...session.turns];
+    const originMap = new Map<string, string[]>(
+      workingTurns.map((t) => [t.id, [t.id]])
+    );
+    const summaries: string[] = [];
+
+    let cursor = 0;
+    while (cursor < workingTurns.length) {
+      const slice = workingTurns.slice(cursor, cursor + WINDOW_SIZE);
+      if (slice.length < 2) break;
+
+      const userPrompt = buildTranscriptFixUserPrompt(session, slice);
+      const rawText = await this.callLLM(TRANSCRIPT_FIX_SYSTEM_PROMPT, userPrompt, 3200);
+      const parsed = TranscriptFixResponseSchema.parse(
+        JSON.parse(extractJsonObject(rawText))
+      );
+      if (parsed.summary) summaries.push(parsed.summary);
+
+      const sliceById = new Map(slice.map((t) => [t.id, t]));
+      const consumed = new Set<string>();
+      const nextSlice: TranscriptTurn[] = [];
+
+      for (const grp of parsed.groups) {
+        const validIds = grp.turnIds.filter((id) => sliceById.has(id) && !consumed.has(id));
+        if (validIds.length === 0) continue;
+        for (const id of validIds) consumed.add(id);
+
+        const members = validIds.map((id) => sliceById.get(id)!);
+        const first = members[0];
+        const last = members[members.length - 1];
+        const mergedOriginIds = members.flatMap((m) => originMap.get(m.id) ?? [m.id]);
+        originMap.set(first.id, mergedOriginIds);
+
+        nextSlice.push({
+          ...first,
+          speakerId: grp.speakerId || first.speakerId,
+          text: grp.text?.trim() || members.map((m) => m.text).join(" "),
+          endSec: Math.max(...members.map((m) => m.endSec), last.endSec),
+        });
+      }
+
+      // Preserve any turn IDs the model omitted so content is never dropped
+      for (const t of slice) {
+        if (!consumed.has(t.id)) {
+          nextSlice.push(t);
+        }
+      }
+
+      const before = workingTurns.slice(0, cursor);
+      const after = workingTurns.slice(cursor + slice.length);
+      workingTurns = [...before, ...nextSlice, ...after];
+
+      if (after.length === 0) break;
+      // Overlap by 1 turn so a split across window boundaries can merge in the next pass
+      cursor = before.length + Math.max(1, nextSlice.length - 1);
+    }
+
+    const groups: TranscriptFixGroup[] = workingTurns.map((t) => ({
+      turnIds: originMap.get(t.id) ?? [t.id],
+      speakerId: t.speakerId,
+      text: t.text,
+    }));
+
+    return {
+      summary:
+        summaries[summaries.length - 1] ||
+        `Cleaned transcript via ${this.config.provider}:${this.config.model}`,
+      groups,
+    };
+  }
+
+  private async callLLM(
+    systemPrompt: string,
+    userPrompt: string,
+    maxTokens = 1800
+  ): Promise<string> {
     if (this.config.provider === "claude-cli") {
       // The prompt goes on stdin: it grows with the session and could exceed argv limits.
       let stdout: string;
@@ -405,7 +522,7 @@ export class DialogueMapperEngine {
             "--output-format",
             "json",
             "--system-prompt",
-            CONKLIN_DIALOGUE_MAPPING_SYSTEM_PROMPT,
+            systemPrompt,
           ],
           userPrompt
         );
@@ -428,9 +545,11 @@ export class DialogueMapperEngine {
           : "";
         throw new Error(`Claude CLI: ${reason}.${signIn}`);
       }
-      rawText = envelope.result;
-    } else if (this.config.provider === "codex-cli") {
-      const combinedPrompt = `${CONKLIN_DIALOGUE_MAPPING_SYSTEM_PROMPT}\n\n---\n\n${userPrompt}`;
+      return envelope.result;
+    }
+
+    if (this.config.provider === "codex-cli") {
+      const combinedPrompt = `${systemPrompt}\n\n---\n\n${userPrompt}`;
       const args = ["exec", "--skip-git-repo-check"];
       if (this.config.model) {
         args.push("--model", this.config.model);
@@ -438,8 +557,10 @@ export class DialogueMapperEngine {
       // `-` makes codex read the whole prompt from stdin (with a prompt argument, piped
       // stdin would be appended as an extra block). Keeps long sessions under argv limits.
       args.push("-");
-      rawText = await runCli("codex", args, combinedPrompt);
-    } else if (this.config.provider === "anthropic") {
+      return runCli("codex", args, combinedPrompt);
+    }
+
+    if (this.config.provider === "anthropic") {
       const url = `${this.config.baseUrl.replace(/\/$/, "")}/messages`;
       const res = await fetch(url, {
         method: "POST",
@@ -450,12 +571,12 @@ export class DialogueMapperEngine {
         },
         body: JSON.stringify({
           model: this.config.model,
-          max_tokens: 1800,
+          max_tokens: maxTokens,
           temperature: 0.2,
-          system: CONKLIN_DIALOGUE_MAPPING_SYSTEM_PROMPT,
+          system: systemPrompt,
           messages: [{ role: "user", content: userPrompt }],
         }),
-        signal: AbortSignal.timeout(45_000),
+        signal: AbortSignal.timeout(60_000),
       });
       if (!res.ok) {
         throw new Error(`Anthropic API HTTP ${res.status}: ${await res.text()}`);
@@ -463,37 +584,48 @@ export class DialogueMapperEngine {
       const data = (await res.json()) as {
         content?: Array<{ type: string; text?: string }>;
       };
-      rawText = data.content?.find((c) => c.type === "text")?.text || "{}";
-    } else {
-      const url = `${this.config.baseUrl.replace(/\/$/, "")}/chat/completions`;
-      const headers: Record<string, string> = {
-        "content-type": "application/json",
-      };
-      if (this.config.apiKey) {
-        headers.authorization = `Bearer ${this.config.apiKey}`;
-      }
-      const res = await fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          model: this.config.model,
-          temperature: 0.2,
-          response_format: { type: "json_object" },
-          messages: [
-            { role: "system", content: CONKLIN_DIALOGUE_MAPPING_SYSTEM_PROMPT },
-            { role: "user", content: userPrompt },
-          ],
-        }),
-        signal: AbortSignal.timeout(45_000),
-      });
-      if (!res.ok) {
-        throw new Error(`LLM API HTTP ${res.status}: ${await res.text()}`);
-      }
-      const data = (await res.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
-      };
-      rawText = data.choices?.[0]?.message?.content || "{}";
+      return data.content?.find((c) => c.type === "text")?.text || "{}";
     }
+
+    const url = `${this.config.baseUrl.replace(/\/$/, "")}/chat/completions`;
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+    };
+    if (this.config.apiKey) {
+      headers.authorization = `Bearer ${this.config.apiKey}`;
+    }
+    const res = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: this.config.model,
+        temperature: 0.2,
+        response_format: { type: "json_object" },
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+      }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!res.ok) {
+      throw new Error(`LLM API HTTP ${res.status}: ${await res.text()}`);
+    }
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    return data.choices?.[0]?.message?.content || "{}";
+  }
+
+  private async runLLMMapper(
+    session: DialogueSession,
+    turns: TranscriptTurn[]
+  ): Promise<IBISOpBatch> {
+    const userPrompt = buildMappingUserPrompt(session, turns);
+    const rawText = await this.callLLM(
+      CONKLIN_DIALOGUE_MAPPING_SYSTEM_PROMPT,
+      userPrompt
+    );
 
     const jsonText = extractJsonObject(rawText);
     const parsed = LLMResponseSchema.parse(JSON.parse(jsonText));

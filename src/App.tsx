@@ -13,6 +13,7 @@ import {
   forgetSession,
   invalidateSessions,
   isUnauthorized,
+  useMapperConfig,
   useSession,
   useSessions,
 } from "@/lib/queries";
@@ -49,6 +50,7 @@ interface SessionLiveState {
   mapperBusy?: boolean;
   mapperMessage?: string;
   mapperProgress?: number;
+  fixingTranscript?: boolean;
 }
 
 export function App() {
@@ -61,6 +63,19 @@ export function App() {
   const sessions = sessionsQuery.data;
   const sessionQuery = useSession(activeSessionId);
   const session = sessionQuery.data;
+  const mapperConfigQuery = useMapperConfig();
+  const mapperConfig = mapperConfigQuery.data;
+  const llmEnabled = Boolean(
+    mapperConfig &&
+      mapperConfig.mode === "llm" &&
+      mapperConfig.provider !== "heuristic" &&
+      (mapperConfig.provider === "claude-cli" ||
+        mapperConfig.provider === "codex-cli" ||
+        mapperConfig.hasApiKey ||
+        /^https?:\/\/(?:localhost|127\.0\.0\.1|\[?::1\]?|host\.docker\.internal)(?:[:/]|$)/i.test(
+          mapperConfig.baseUrl.trim()
+        ))
+  );
   // Still showing the previous session while the newly selected one loads (keepPreviousData).
   // Compared by id, not isLoading: the live stream's snapshot can fill the cache first.
   const isSwitching = session !== undefined && session.id !== activeSessionId;
@@ -133,6 +148,7 @@ export function App() {
   const mapperBusy = activeLive?.mapperBusy ?? false;
   const mapperMessage = activeLive?.mapperMessage;
   const mapperProgress = activeLive?.mapperProgress;
+  const fixingTranscript = activeLive?.fixingTranscript ?? false;
 
   const pushInbox = useCallback(
     (input: { severity: InboxSeverity; source: string; message: string }) => {
@@ -628,6 +644,33 @@ export function App() {
     }
   };
 
+  const handleFixTranscript = async () => {
+    if (!session || fixingTranscript) return;
+    const targetId = session.id;
+    patchSessionLive(targetId, { fixingTranscript: true });
+    try {
+      const res = await api.fixTranscript(targetId);
+      cacheSession(res.session);
+      await invalidateSessions();
+      pushInbox({
+        severity: "info",
+        source: "Transcript",
+        message:
+          res.mergedCount > 0 || res.reassignedCount > 0
+            ? `Fixed transcript: merged ${res.mergedCount} split turn${res.mergedCount === 1 ? "" : "s"}${
+                res.reassignedCount > 0
+                  ? `, fixed ${res.reassignedCount} speaker attribution${res.reassignedCount === 1 ? "" : "s"}`
+                  : ""
+              }.`
+            : "Transcript already looked clean — no merges or reassignments needed.",
+      });
+    } catch (err) {
+      reportError("Transcript", err);
+    } finally {
+      patchSessionLive(targetId, { fixingTranscript: false });
+    }
+  };
+
   const handleImportYouTube = async (params: {
     url: string;
     startSec?: number;
@@ -921,6 +964,8 @@ export function App() {
                 seekRequest={seekRequest}
                 activeSpeakerFilter={activeSpeakerFilter}
                 mapperBusy={mapperBusy}
+                fixingTranscript={fixingTranscript}
+                llmEnabled={llmEnabled}
                 isTranscribing={isTranscribing}
                 speechMessage={speechMessage}
                 speechProgress={speechProgress}
@@ -968,6 +1013,7 @@ export function App() {
                     .analyzeMap(session.id, false, true)
                     .catch((err) => reportError("Mapper", err))
                 }
+                onFixTranscript={() => void handleFixTranscript()}
                 onDropAudioFile={(f) => void handleUploadAudio(f)}
               />
             ) : (

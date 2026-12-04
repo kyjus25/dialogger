@@ -172,3 +172,54 @@ ${unmappedText}
 
 Respond with JSON only.`;
 }
+
+export const TRANSCRIPT_FIX_SYSTEM_PROMPT = `You clean up raw diarized speech transcripts that were fragmented by live microphone commits, ASR pause boundaries, or brief speaker-diarization glitches.
+
+## Rules
+1. **Merge broken sentences & continuous thoughts**: Combine consecutive turns by the same speaker when a sentence or continuous thought was split across turn boundaries, joining them into one clean, readable paragraph.
+2. **Fix obvious diarization glitches**: If a speaker is mid-sentence or mid-thought and a short fragment is clearly misattributed to another speaker (e.g. a 2–10 word blip in the middle of one speaker's sentence), reassign it to the true speaker and merge it into that turn.
+3. **Preserve real speaker turns & exact meaning**:
+   - Do NOT merge distinct turns from different speakers who are genuinely replying to, interrupting, or conversing with each other.
+   - Do NOT summarize, paraphrase, drop content, or invent words — only fix boundary spacing, capitalization, and broken sentence punctuation where turns were split.
+4. **Account for EVERY turn ID**: Every turn ID provided in the input MUST appear in exactly one group, in chronological order. If a turn needs no changes, include it as a single-element group with its original \`turnIds\`, \`speakerId\`, and \`text\`.
+
+## Output Format
+Return ONLY valid JSON matching this schema (no markdown fences, no commentary):
+{
+  "summary": "Brief 1-sentence summary of what was merged or reassigned",
+  "groups": [
+    {
+      "turnIds": ["trn_1", "trn_2"],
+      "speakerId": "speaker_1",
+      "text": "Cleanly joined text of those turns"
+    }
+  ]
+}`;
+
+export function buildTranscriptFixUserPrompt(
+  session: DialogueSession,
+  turns: TranscriptTurn[]
+): string {
+  const speakerLookup = new Map(session.speakers.map((s) => [s.id, s]));
+  const speakerList =
+    session.speakers.length === 0
+      ? "(None)"
+      : session.speakers
+          .map((s) => `- ${s.id}: ${s.name}${s.role ? ` (${s.role})` : ""}`)
+          .join("\n");
+
+  const lines = turns
+    .map((t) => {
+      const spk = speakerLookup.get(t.speakerId);
+      return `[${t.id}] ${t.speakerId} (${spk?.name || t.speakerId}, ${t.startSec}s–${t.endSec}s): ${t.text}`;
+    })
+    .join("\n");
+
+  return `## Speakers
+${speakerList}
+
+## Transcript Turns to Clean Up (chronological order)
+${lines}
+
+Respond with JSON only.`;
+}

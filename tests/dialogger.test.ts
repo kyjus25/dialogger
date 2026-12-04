@@ -885,6 +885,101 @@ describe("parseTranscript", () => {
       { speakerChannel: 2, speakerName: "Bob", text: "Yes, tests are green.", startSec: 16, endSec: undefined, source: "file" },
     ]);
   });
+
+  it("merges fragmented turns, fixes diarization blips, remaps provenance, and requires LLM mode", async () => {
+    const store = createIsolatedStore();
+    const session = store.createSession({ title: "Live Mic Split" });
+    const [t1, t2, t3, t4] = store.appendTurns(session.id, [
+      {
+        speakerChannel: 1,
+        speakerName: "Carl",
+        text: "She was a tortoiseshell,",
+        startSec: 1,
+        endSec: 3,
+        words: [{ word: "She", start: 1, end: 1.5, speaker: 1 }],
+        source: "live",
+        mapped: true,
+      },
+      {
+        speakerChannel: 2,
+        speakerName: "Speaker 2",
+        text: "Persian cat worth more",
+        startSec: 3.1,
+        endSec: 4.5,
+        words: [{ word: "Persian", start: 3.1, end: 3.6, speaker: 2 }],
+        source: "live",
+        mapped: true,
+      },
+      {
+        speakerChannel: 1,
+        speakerName: "Carl",
+        text: "than I made in a year.",
+        startSec: 4.6,
+        endSec: 6.2,
+        words: [{ word: "than", start: 4.6, end: 5.0, speaker: 1 }],
+        source: "live",
+        mapped: true,
+      },
+      {
+        speakerChannel: 2,
+        speakerName: "Speaker 2",
+        text: "What was her name?",
+        startSec: 7.0,
+        endSec: 8.5,
+        source: "live",
+        mapped: false,
+      },
+    ]);
+
+    store.applyMapOps(session.id, {
+      actor: "model",
+      ops: [
+        {
+          op: "add_node",
+          id: "n-cat",
+          type: "note",
+          label: "Expensive tortoiseshell Persian cat",
+          parentId: null,
+          turnIds: [t2.id, t3.id],
+          speakerIds: [t2.speakerId, t3.speakerId],
+        },
+      ],
+    });
+
+    // Omit t4 from groups to confirm omitted turns are still preserved
+    const applied = store.applyTranscriptFixes(session.id, [
+      {
+        turnIds: [t1.id, t2.id, t3.id],
+        speakerId: t1.speakerId,
+        text: "She was a tortoiseshell, Persian cat worth more than I made in a year.",
+      },
+    ])!;
+
+    expect(applied.beforeCount).toBe(4);
+    expect(applied.afterCount).toBe(2);
+    expect(applied.mergedCount).toBe(2);
+    expect(applied.reassignedCount).toBe(1);
+    expect(applied.session.turns[0]).toMatchObject({
+      id: t1.id,
+      speakerId: t1.speakerId,
+      text: "She was a tortoiseshell, Persian cat worth more than I made in a year.",
+      startSec: 1,
+      endSec: 6.2,
+      mapped: true,
+    });
+    expect(applied.session.turns[0].words).toHaveLength(3);
+    expect(applied.session.turns[1].id).toBe(t4.id);
+
+    // IBIS node provenance remapped from merged turn IDs to survivor t1.id and Carl's speakerId
+    const node = applied.session.nodes.find((n) => n.id === "n-cat")!;
+    expect(node.turnIds).toEqual([t1.id]);
+    expect(node.speakerIds).toEqual([t1.speakerId]);
+
+    // Heuristic mode rejects fixTranscript cleanly
+    const { mapper } = createIsolatedMapper({ DIALOGGER_LLM_PROVIDER: "heuristic" });
+    expect(mapper.canRunLLM()).toBe(false);
+    await expect(mapper.fixTranscript(applied.session)).rejects.toThrow(/requires an LLM/i);
+  });
 });
 
 describe("YouTube URL validation", () => {

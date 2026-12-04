@@ -13,6 +13,7 @@ import Sparkles from "lucide-react/icons/sparkles";
 import UploadCloud from "lucide-react/icons/cloud-upload";
 import Users from "lucide-react/icons/users";
 import Volume2 from "lucide-react/icons/volume-2";
+import WandSparkles from "lucide-react/icons/wand-sparkles";
 import type { DialogueSession, Speaker, TranscriptTurn } from "@shared/schemas/models";
 import { formatTime } from "@/lib/format";
 import { Skeleton } from "@/components/Skeleton";
@@ -83,6 +84,8 @@ interface TranscriptPanelProps {
   seekRequest: { sec: number; nonce: number } | null;
   activeSpeakerFilter: string | null;
   mapperBusy: boolean;
+  fixingTranscript: boolean;
+  llmEnabled: boolean;
   isTranscribing: boolean;
   speechMessage?: string;
   speechProgress?: number;
@@ -105,6 +108,7 @@ interface TranscriptPanelProps {
   onSubmitManualTurn: (speakerChannel: number, text: string) => Promise<void>;
   onToggleAutoMap: (enabled: boolean) => void;
   onAnalyzeUnmapped: () => void;
+  onFixTranscript: () => void;
   onDropAudioFile: (file: File) => void;
 }
 
@@ -116,6 +120,8 @@ export function TranscriptPanel({
   seekRequest,
   activeSpeakerFilter,
   mapperBusy,
+  fixingTranscript,
+  llmEnabled,
   isTranscribing,
   speechMessage,
   speechProgress,
@@ -131,6 +137,7 @@ export function TranscriptPanel({
   onSubmitManualTurn,
   onToggleAutoMap,
   onAnalyzeUnmapped,
+  onFixTranscript,
   onDropAudioFile,
 }: TranscriptPanelProps) {
   const [editingSpeakerId, setEditingSpeakerId] = useState<string | null>(null);
@@ -322,14 +329,40 @@ export function TranscriptPanel({
 
       {/* Speakers Strip (Nemotron 3 Diarization — up to 8 speakers, inline rename!) */}
       <div className="px-4 py-2.5 border-b border-stone-100 bg-stone-50/60">
-        <div className="flex items-center justify-between mb-1.5">
+        <div className="flex items-center justify-between gap-2 mb-1.5">
           <span className="inline-flex items-center gap-1 text-[11px] font-medium text-stone-500">
             <Users className="w-3 h-3" />
             Speakers ({session.speakers.length}/8)
           </span>
-          <span className="text-[10px] font-mono-code text-stone-400 truncate max-w-[190px]">
-            {session.speechConfig.diarizationModel}
-          </span>
+          {session.turns.length >= 2 ? (
+            <Tooltip
+              content={
+                llmEnabled
+                  ? "Use the configured LLM to merge split sentences and fix obvious speaker diarization glitches"
+                  : "Enable an LLM model in Settings to use Fix transcript"
+              }
+            >
+              <span className="inline-flex">
+                <button
+                  type="button"
+                  disabled={!llmEnabled || fixingTranscript || isTranscribing || mapperBusy}
+                  onClick={onFixTranscript}
+                  className="cursor-pointer disabled:cursor-not-allowed inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-stone-200 bg-white text-[11px] font-medium text-stone-700 hover:bg-stone-100 hover:text-stone-900 transition disabled:opacity-45"
+                >
+                  {fixingTranscript ? (
+                    <Loader2 className="w-3 h-3 animate-spin text-blue-600" />
+                  ) : (
+                    <WandSparkles className="w-3 h-3 text-blue-600" />
+                  )}
+                  {fixingTranscript ? "Fixing…" : "Fix transcript"}
+                </button>
+              </span>
+            </Tooltip>
+          ) : (
+            <span className="text-[10px] font-mono-code text-stone-400 truncate max-w-[190px]">
+              {session.speechConfig.diarizationModel}
+            </span>
+          )}
         </div>
 
         {session.speakers.length === 0 ? (
