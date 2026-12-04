@@ -653,22 +653,39 @@ export class DialogueMapperEngine {
     if (this.config.apiKey) {
       headers.authorization = `Bearer ${this.config.apiKey}`;
     }
-    const res = await fetch(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        model: this.config.model,
-        temperature: 0.2,
-        response_format: { type: "json_object" },
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: userPrompt },
-        ],
-      }),
-      signal: httpSignal,
-    });
+    const basePayload = {
+      model: this.config.model,
+      temperature: 0.2,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt },
+      ],
+    };
+    // LM Studio (and several local OpenAI-compatible servers) reject `response_format: { type: "json_object" }`.
+    const sendChat = (includeJsonFormat: boolean) =>
+      fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(
+          includeJsonFormat
+            ? { ...basePayload, response_format: { type: "json_object" } }
+            : basePayload
+        ),
+        signal: httpSignal,
+      });
+
+    const tryJsonFormat = !isLocalHttpUrl(this.config.baseUrl);
+    let res = await sendChat(tryJsonFormat);
     if (!res.ok) {
-      throw new Error(`LLM API HTTP ${res.status}: ${await res.text()}`);
+      const errText = await res.text();
+      if (tryJsonFormat && res.status === 400 && /response_format/i.test(errText)) {
+        res = await sendChat(false);
+        if (!res.ok) {
+          throw new Error(`LLM API HTTP ${res.status}: ${await res.text()}`);
+        }
+      } else {
+        throw new Error(`LLM API HTTP ${res.status}: ${errText}`);
+      }
     }
     const data = (await res.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
@@ -1107,7 +1124,7 @@ function distillLabel(sentence: string): string {
 }
 
 function extractJsonObject(text: string): string {
-  const trimmed = text.trim();
+  const trimmed = text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
   const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fenced) return fenced[1].trim();
   const first = trimmed.indexOf("{");
