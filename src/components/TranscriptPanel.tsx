@@ -141,6 +141,8 @@ export function TranscriptPanel({
   const [dragOver, setDragOver] = useState(false);
   const [visibleLimit, setVisibleLimit] = useState(TURN_PAGE_SIZE);
 
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const loadMoreRef = useRef<HTMLDivElement>(null);
   const listEndRef = useRef<HTMLDivElement>(null);
   const turnRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
@@ -204,6 +206,24 @@ export function TranscriptPanel({
 
   const renderedTurns = visibleTurns.slice(0, visibleLimit);
   const hiddenTurnCount = Math.max(0, visibleTurns.length - renderedTurns.length);
+
+  // Lazy-load the next page of turns as the user nears the bottom of the feed
+  useEffect(() => {
+    if (hiddenTurnCount === 0) return;
+    const root = scrollContainerRef.current;
+    const sentinel = loadMoreRef.current;
+    if (!root || !sentinel) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisibleLimit((n) => Math.min(visibleTurns.length, n + TURN_PAGE_SIZE));
+        }
+      },
+      { root, rootMargin: "300px 0px" }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hiddenTurnCount, visibleTurns.length]);
 
   // Map turnId -> linked IBIS node count
   const nodeCountByTurn = new Map<string, number>();
@@ -433,7 +453,10 @@ export function TranscriptPanel({
       )}
 
       {/* Transcript Turns Feed */}
-      <div className="flex-1 overflow-y-auto px-3 py-3 space-y-2">
+      <div
+        ref={scrollContainerRef}
+        className="flex-1 overflow-y-auto px-3 py-3 space-y-2"
+      >
         {visibleTurns.length === 0 && !partialText && !isTranscribing ? (
           <div className="h-full flex flex-col items-center justify-center text-center px-6 py-10 text-stone-400">
             <AudioLines className="w-8 h-8 mb-3 text-stone-300" />
@@ -561,14 +584,11 @@ export function TranscriptPanel({
             );
           })}
           {hiddenTurnCount > 0 && (
-            <div className="pt-1 pb-2 text-center">
-              <button
-                type="button"
-                onClick={() => setVisibleLimit((n) => n + TURN_PAGE_SIZE)}
-                className="cursor-pointer px-3 py-1.5 rounded-lg border border-stone-200 bg-stone-50 hover:bg-stone-100 text-xs font-medium text-stone-700 transition"
-              >
-                Show {Math.min(TURN_PAGE_SIZE, hiddenTurnCount)} more ({hiddenTurnCount.toLocaleString()} remaining)
-              </button>
+            <div
+              ref={loadMoreRef}
+              className="py-2 text-center text-[11px] text-stone-400"
+            >
+              Loading more turns… ({hiddenTurnCount.toLocaleString()} remaining)
             </div>
           )}
           </>
