@@ -282,9 +282,13 @@ export const FixTranscriptResponseSchema = named(
     mergedCount: z.number().int(),
     reassignedCount: z.number().int(),
     summary: z.string(),
+    inProgress: z
+      .boolean()
+      .optional()
+      .describe("True when background LLM diarization cleanup is continuing window by window over SSE"),
     session: DialogueSessionSchema,
   }),
-  "Result of LLM-assisted transcript cleanup (merging split sentences and fixing diarization glitches)."
+  "Result of transcript cleanup (merging split sentences and fixing diarization glitches)."
 );
 export type FixTranscriptResponse = z.infer<typeof FixTranscriptResponseSchema>;
 

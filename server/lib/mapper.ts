@@ -448,6 +448,44 @@ export class DialogueMapperEngine {
   }
 
   /**
+   * Analyzes a single transcript window via the configured LLM and returns only
+   * validated `turnId -> speakerId` diarization reassignments.
+   */
+  async detectDiarizationFixesForWindow(
+    session: DialogueSession,
+    slice: TranscriptTurn[],
+    signal?: AbortSignal
+  ): Promise<{ summary?: string; reassignments: Map<string, string> }> {
+    const validSpeakerIds = new Set(session.speakers.map((s) => s.id));
+    const reassignments = new Map<string, string>();
+    if (!this.canRunLLM() || slice.length < 2) {
+      return { reassignments };
+    }
+    const windowSpeakers = new Set(slice.map((t) => t.speakerId));
+    if (windowSpeakers.size < 2) {
+      return { reassignments };
+    }
+
+    const userPrompt = buildTranscriptFixUserPrompt(session, slice);
+    const rawText = await this.callLLM(
+      TRANSCRIPT_FIX_SYSTEM_PROMPT,
+      userPrompt,
+      1200,
+      signal
+    );
+    const parsed = TranscriptFixResponseSchema.parse(
+      JSON.parse(extractJsonObject(rawText))
+    );
+    const sliceIds = new Set(slice.map((t) => t.id));
+    for (const r of parsed.reassignments) {
+      if (sliceIds.has(r.turnId) && validSpeakerIds.has(r.speakerId)) {
+        reassignments.set(r.turnId, r.speakerId);
+      }
+    }
+    return { summary: parsed.summary, reassignments };
+  }
+
+  /**
    * Fixes obvious speaker-diarization glitches via the configured LLM (compact
    * turnId->speakerId reassignments, no text echoing) and deterministically merges
    * all consecutive same-speaker turns into clean formatted boxes.
@@ -494,7 +532,6 @@ export class DialogueMapperEngine {
         const slice = session.turns.slice(i, i + WINDOW_SIZE);
         if (slice.length < 2) break;
 
-        // Skip windows that only have 1 speaker — nothing for diarization to disambiguate
         const windowSpeakers = new Set(
           slice.map((t) => reassignments.get(t.id) ?? t.speakerId)
         );
@@ -512,29 +549,19 @@ export class DialogueMapperEngine {
           progress: total > WINDOW_SIZE ? i / total : undefined,
         });
 
-        // Feed already-applied reassignments into overlapping context turns
         const contextSlice = slice.map((t) => {
           const reassigned = reassignments.get(t.id);
           return reassigned ? { ...t, speakerId: reassigned } : t;
         });
 
-        const userPrompt = buildTranscriptFixUserPrompt(session, contextSlice);
-        const rawText = await this.callLLM(
-          TRANSCRIPT_FIX_SYSTEM_PROMPT,
-          userPrompt,
-          1200,
+        const res = await this.detectDiarizationFixesForWindow(
+          session,
+          contextSlice,
           options?.signal
         );
-        const parsed = TranscriptFixResponseSchema.parse(
-          JSON.parse(extractJsonObject(rawText))
-        );
-        if (parsed.summary) summaries.push(parsed.summary);
-
-        const sliceIds = new Set(slice.map((t) => t.id));
-        for (const r of parsed.reassignments) {
-          if (sliceIds.has(r.turnId) && validSpeakerIds.has(r.speakerId)) {
-            reassignments.set(r.turnId, r.speakerId);
-          }
+        if (res.summary) summaries.push(res.summary);
+        for (const [tid, spk] of res.reassignments) {
+          reassignments.set(tid, spk);
         }
 
         if (i + WINDOW_SIZE >= total) break;
@@ -562,9 +589,11 @@ export class DialogueMapperEngine {
     maxTokens = 1800,
     signal?: AbortSignal
   ): Promise<string> {
+    // Local reasoning models (Gemma 4, Qwen 3, DeepSeek-R1) can spend 45-120s thinking on CPU/MPS
+    const timeoutMs = isLocalHttpUrl(this.config.baseUrl) ? 180_000 : 90_000;
     const httpSignal = signal
-      ? AbortSignal.any([AbortSignal.timeout(60_000), signal])
-      : AbortSignal.timeout(60_000);
+      ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal])
+      : AbortSignal.timeout(timeoutMs);
     if (this.config.provider === "claude-cli") {
       // The prompt goes on stdin: it grows with the session and could exceed argv limits.
       let stdout: string;

@@ -994,6 +994,7 @@ export class SessionStore {
         afterCount: number;
         mergedCount: number;
         reassignedCount: number;
+        replacedBy: Map<string, string>;
       }
     | undefined {
     const session = this.sessions.get(sessionId);
@@ -1007,6 +1008,7 @@ export class SessionStore {
         afterCount: 0,
         mergedCount: 0,
         reassignedCount: 0,
+        replacedBy: new Map(),
       };
     }
 
@@ -1115,6 +1117,7 @@ export class SessionStore {
       afterCount,
       mergedCount: Math.max(0, beforeCount - afterCount),
       reassignedCount,
+      replacedBy,
     };
   }
 

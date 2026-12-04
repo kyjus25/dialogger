@@ -293,11 +293,13 @@ export function App() {
           break;
 
         case "mapper.status":
-          patchSessionLive(sessionId, {
+          patchSessionLive(sessionId, (prev) => ({
             mapperBusy: evt.status === "analyzing",
             mapperMessage: evt.status === "analyzing" ? evt.message : undefined,
             mapperProgress: evt.status === "analyzing" ? evt.progress : undefined,
-          });
+            fixingTranscript:
+              evt.status === "analyzing" ? prev?.fixingTranscript : false,
+          }));
           if (evt.status === "error" && evt.message) {
             pushInbox({ severity: "error", source: "Mapper", message: evt.message });
           } else if (evt.status === "warning" && evt.message) {
@@ -657,27 +659,34 @@ export function App() {
       const res = await api.fixTranscript(targetId);
       cacheSession(res.session);
       await invalidateSessions();
-      pushInbox({
-        severity: "info",
-        source: "Transcript",
-        message:
-          res.mergedCount > 0 || res.reassignedCount > 0
-            ? `Fixed transcript: merged ${res.mergedCount} split turn${res.mergedCount === 1 ? "" : "s"}${
-                res.reassignedCount > 0
-                  ? `, fixed ${res.reassignedCount} speaker attribution${res.reassignedCount === 1 ? "" : "s"}`
-                  : ""
-              }.`
-            : "Transcript already looked clean — no merges or reassignments needed.",
-      });
+      if (!res.inProgress) {
+        patchSessionLive(targetId, {
+          fixingTranscript: false,
+          mapperBusy: false,
+          mapperMessage: undefined,
+          mapperProgress: undefined,
+        });
+        pushInbox({
+          severity: "info",
+          source: "Transcript",
+          message:
+            res.mergedCount > 0 || res.reassignedCount > 0
+              ? `Fixed transcript: merged ${res.mergedCount} split turn${res.mergedCount === 1 ? "" : "s"}${
+                  res.reassignedCount > 0
+                    ? `, fixed ${res.reassignedCount} speaker attribution${res.reassignedCount === 1 ? "" : "s"}`
+                    : ""
+                }.`
+              : "Transcript already looked clean — no merges or reassignments needed.",
+        });
+      }
     } catch (err) {
-      reportError("Transcript", err);
-    } finally {
       patchSessionLive(targetId, {
         fixingTranscript: false,
         mapperBusy: false,
         mapperMessage: undefined,
         mapperProgress: undefined,
       });
+      reportError("Transcript", err);
     }
   };
 
