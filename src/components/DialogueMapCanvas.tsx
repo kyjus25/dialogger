@@ -276,7 +276,7 @@ export function DialogueMapCanvas({
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="block text-sm font-semibold leading-tight">
-                    Try a YouTube Link
+                    Import from YouTube
                   </span>
                   <span className="block text-xs text-stone-300 mt-0.5 truncate">
                     Download audio, diarize speakers locally, and map live
