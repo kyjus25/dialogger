@@ -53,6 +53,7 @@ async function runProgressiveDiarizationFix(
   initialMergedCount: number
 ): Promise<void> {
   const WINDOW_SIZE = 20;
+  const initialTurnCount = sessionStore.getSession(sessionId)?.turns.length ?? 0;
   let totalMerged = initialMergedCount;
   let totalReassigned = 0;
 
@@ -63,28 +64,34 @@ async function runProgressiveDiarizationFix(
       if (!cur || sessionStore.getGeneration(sessionId) !== startGen) return;
 
       const turns = cur.turns;
-      if (startIdx >= turns.length) break;
+      const prevLen = turns.length;
+      if (startIdx >= prevLen) break;
       const slice = turns.slice(startIdx, startIdx + WINDOW_SIZE);
       if (slice.length < 2) break;
 
-      const isLastWindow = startIdx + slice.length >= turns.length;
-      const anchorTurnId =
-        !isLastWindow && slice.length >= 2 ? slice[slice.length - 2].id : null;
+      const isLastWindow = startIdx + slice.length >= prevLen;
+      // Anchor on the first turn *after* this window (outside `slice`), so even if the entire
+      // window collapses into turn 0 we never skip the turns that immediately follow it.
+      const afterWindowTurnId = !isLastWindow ? turns[startIdx + slice.length].id : null;
 
       const windowSpeakers = new Set(slice.map((t) => t.speakerId));
+      let replacedBy: Map<string, string> | undefined;
       if (windowSpeakers.size >= 2) {
         const windowStart = startIdx + 1;
-        const windowEnd = Math.min(turns.length, startIdx + slice.length);
+        const windowEnd = Math.min(prevLen, startIdx + slice.length);
+        const remaining = prevLen - startIdx;
+        const progress =
+          initialTurnCount > WINDOW_SIZE
+            ? Math.min(0.95, Math.max(0, 1 - remaining / initialTurnCount))
+            : undefined;
         sessionStore.broadcast(sessionId, {
           type: "mapper.status",
           status: "analyzing",
           message:
-            turns.length > WINDOW_SIZE
-              ? `Fixing speaker splits (turns ${windowStart}–${windowEnd} of ${turns.length})…`
-              : `Fixing speaker splits (${turns.length} turns)…`,
-          ...(turns.length > WINDOW_SIZE
-            ? { progress: startIdx / turns.length }
-            : {}),
+            prevLen > WINDOW_SIZE
+              ? `Fixing speaker splits (turns ${windowStart}–${windowEnd} of ${prevLen})…`
+              : `Fixing speaker splits (${prevLen} turns)…`,
+          ...(progress !== undefined ? { progress } : {}),
         });
 
         const { reassignments } = await dialogueMapper.detectDiarizationFixesForWindow(
@@ -108,21 +115,23 @@ async function runProgressiveDiarizationFix(
           if (applied) {
             totalMerged += applied.mergedCount;
             totalReassigned += applied.reassignedCount;
-            if (anchorTurnId) {
-              const mappedAnchor = applied.replacedBy.get(anchorTurnId) ?? anchorTurnId;
-              const nextIdx = applied.session.turns.findIndex((t) => t.id === mappedAnchor);
-              startIdx = nextIdx > startIdx ? nextIdx : startIdx + Math.max(1, slice.length - 2);
-              continue;
-            }
+            replacedBy = applied.replacedBy;
           }
         }
       }
 
-      if (isLastWindow || !anchorTurnId) break;
+      if (isLastWindow || !afterWindowTurnId) break;
       const latest = sessionStore.getSession(sessionId);
       if (!latest) return;
-      const nextIdx = latest.turns.findIndex((t) => t.id === anchorTurnId);
-      startIdx = nextIdx > startIdx ? nextIdx : startIdx + Math.max(1, slice.length - 2);
+      const mappedAfterId = replacedBy?.get(afterWindowTurnId) ?? afterWindowTurnId;
+      const afterIdx = latest.turns.findIndex((t) => t.id === mappedAfterId);
+      if (afterIdx < 0) break;
+      // Step back 2 turns before the first unvisited turn so boundary splits get overlapped context
+      const nextStart = Math.max(0, afterIdx - 2);
+      startIdx =
+        nextStart > startIdx || latest.turns.length < prevLen
+          ? nextStart
+          : startIdx + Math.max(1, slice.length - 2);
     }
 
     const stopped = ctrl.signal.aborted;
