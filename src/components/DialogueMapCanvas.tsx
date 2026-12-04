@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ChevronRight from "lucide-react/icons/chevron-right";
 import Compass from "lucide-react/icons/compass";
+import FileAudio from "lucide-react/icons/file-audio";
 import FileText from "lucide-react/icons/file-text";
 import Maximize2 from "lucide-react/icons/maximize-2";
 import Minus from "lucide-react/icons/minus";
 import Play from "lucide-react/icons/play";
 import Plus from "lucide-react/icons/plus";
-import Upload from "lucide-react/icons/upload";
 import { YoutubeIcon as Youtube } from "@/components/YoutubeIcon";
 import {
   type DialogueSession,
@@ -294,7 +294,7 @@ export function DialogueMapCanvas({
                 className="group cursor-pointer w-full flex items-center gap-3.5 px-3.5 py-3 rounded-xl border border-stone-200 bg-white text-stone-800 hover:bg-stone-50 hover:border-stone-300 transition text-left"
               >
                 <span className="w-9 h-9 rounded-lg bg-stone-100 text-stone-600 flex items-center justify-center shrink-0">
-                  <Upload className="w-4 h-4" />
+                  <FileAudio className="w-4 h-4" />
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="block text-sm font-semibold text-stone-900 leading-tight">

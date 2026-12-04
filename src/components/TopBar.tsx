@@ -324,7 +324,7 @@ export function TopBar({
             align="right"
             className="w-52 bg-white border border-stone-200 rounded-xl shadow-lg py-1.5 text-xs"
             trigger={(menuTrigger) => (
-              <Tooltip content="Export Dialogue Map" label>
+              <Tooltip content="Export" label>
                 <button
                   type="button"
                   {...menuTrigger}
@@ -349,6 +349,14 @@ export function TopBar({
               }}
             >
               Conklin IBIS Outline (.md)
+            </MenuItem>
+            <MenuItem
+              disabled={!session || session.turns.length === 0}
+              onSelect={() => {
+                if (session) void loadExport().then((m) => m.exportTranscriptAsText(session));
+              }}
+            >
+              Transcript (.txt)
             </MenuItem>
             <MenuItem
               onSelect={() => {

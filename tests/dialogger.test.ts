@@ -22,6 +22,7 @@ import {
 } from "../server/lib/prompt";
 import { isValidYouTubeUrl, parseDownloadProgress } from "../server/lib/youtube";
 import { parseTranscript } from "../server/lib/transcript";
+import { formatTranscriptAsText } from "../src/lib/export";
 import { AppendTurnsRequestSchema, IBISOpBatchSchema } from "../shared/schemas/contracts";
 import { SessionSSEEventSchema } from "../shared/schemas/events";
 import { toOpenApiComponents } from "../shared/schemas/registry";
@@ -857,6 +858,24 @@ describe("parseTranscript", () => {
         endSec: 4,
         source: "file",
       },
+    ]);
+  });
+
+  it("round-trips exported plain-text transcripts cleanly", () => {
+    const store = createIsolatedStore();
+    const session = store.createSession({ title: "Round Trip" });
+    store.appendTurns(session.id, [
+      { speakerChannel: 1, speakerName: "Alice", text: "Should we launch Friday?", startSec: 12, endSec: 15, source: "live" },
+      { speakerChannel: 2, speakerName: "Bob", text: "Yes, tests are green.", startSec: 16, endSec: 19, source: "live" },
+    ]);
+    const exported = formatTranscriptAsText(store.getSession(session.id)!);
+    expect(exported).toBe(
+      "[0:12] Alice: Should we launch Friday?\n[0:16] Bob: Yes, tests are green.\n"
+    );
+    const reparsed = parseTranscript(exported, "round-trip-transcript.txt");
+    expect(reparsed.turns).toEqual([
+      { speakerChannel: 1, speakerName: "Alice", text: "Should we launch Friday?", startSec: 12, endSec: undefined, source: "file" },
+      { speakerChannel: 2, speakerName: "Bob", text: "Yes, tests are green.", startSec: 16, endSec: undefined, source: "file" },
     ]);
   });
 });
