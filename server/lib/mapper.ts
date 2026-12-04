@@ -1,4 +1,6 @@
 import { execFile, execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import { promisify } from "node:util";
 import crypto from "node:crypto";
 import {
@@ -11,7 +13,11 @@ import {
 } from "../../shared/schemas/models";
 import type { LocalModelsResponse } from "../../shared/schemas/contracts";
 import type { MapperConfigInfo } from "../../shared/schemas/events";
-import { isLocalHttpUrl } from "../../shared/mapper-options";
+import {
+  isLocalHttpUrl,
+  MAPPER_MODES,
+  MAPPER_PROVIDERS,
+} from "../../shared/mapper-options";
 import {
   CONKLIN_DIALOGUE_MAPPING_SYSTEM_PROMPT,
   buildMappingUserPrompt,
@@ -90,16 +96,30 @@ function commandExists(cmd: string): boolean {
 
 const HAS_CLAUDE_CLI = commandExists("claude");
 const HAS_CODEX_CLI = commandExists("codex");
+const DEFAULT_DATA_DIR =
+  process.env.DIALOGGER_DATA_DIR || path.resolve(process.cwd(), ".dialogger-data");
 
-function detectInitialConfig(): RuntimeMapperConfig {
-  const anthropicKey = process.env.ANTHROPIC_API_KEY || "";
-  const openaiKey = process.env.OPENAI_API_KEY || "";
-  const xaiKey = process.env.XAI_API_KEY || "";
-  const explicitProvider = process.env.DIALOGGER_LLM_PROVIDER as
+export function detectInitialConfig(
+  env: NodeJS.ProcessEnv = process.env
+): RuntimeMapperConfig {
+  const anthropicKey = env.ANTHROPIC_API_KEY || "";
+  const openaiKey = env.OPENAI_API_KEY || "";
+  const xaiKey = env.XAI_API_KEY || "";
+  const explicitProvider = env.DIALOGGER_LLM_PROVIDER as
     | RuntimeMapperConfig["provider"]
     | undefined;
-  const explicitBaseUrl = process.env.DIALOGGER_LLM_BASE_URL || "";
-  const explicitModel = process.env.DIALOGGER_LLM_MODEL || "";
+  const explicitBaseUrl = env.DIALOGGER_LLM_BASE_URL || "";
+  const explicitModel = env.DIALOGGER_LLM_MODEL || "";
+
+  if (explicitProvider === "heuristic") {
+    return {
+      mode: "heuristic",
+      provider: "heuristic",
+      baseUrl: explicitBaseUrl || "https://api.openai.com/v1",
+      model: explicitModel || "gpt-4.1-mini",
+      apiKey: "",
+    };
+  }
 
   // Prefer Claude Code CLI (Sonnet via existing subscription — smarter than gpt-4.1-mini, $0 extra API cost!)
   if (
@@ -129,42 +149,67 @@ function detectInitialConfig(): RuntimeMapperConfig {
   }
 
   if (explicitProvider === "anthropic" || (!explicitProvider && anthropicKey)) {
+    const baseUrl = explicitBaseUrl || "https://api.anthropic.com/v1";
+    const apiKey = resolveEnvKeyForDestination("anthropic", baseUrl, env);
     return {
-      mode: anthropicKey ? "llm" : "heuristic",
+      mode: apiKey ? "llm" : "heuristic",
       provider: "anthropic",
-      baseUrl: explicitBaseUrl || "https://api.anthropic.com/v1",
+      baseUrl,
       model: explicitModel || "claude-sonnet-4-5",
-      apiKey: anthropicKey,
+      apiKey,
     };
   }
 
-  if (openaiKey) {
+  if (explicitProvider === "openai-compatible") {
+    const baseUrl =
+      explicitBaseUrl ||
+      (openaiKey
+        ? "https://api.openai.com/v1"
+        : xaiKey
+          ? "https://api.x.ai/v1"
+          : "https://api.openai.com/v1");
+    const apiKey = resolveEnvKeyForDestination("openai-compatible", baseUrl, env);
+    const defaultModel =
+      baseUrl.includes("api.x.ai") ? "grok-3-mini" : "gpt-4.1-mini";
     return {
-      mode: "llm",
+      mode: apiKey || isLocalHttpUrl(baseUrl) ? "llm" : "heuristic",
       provider: "openai-compatible",
-      baseUrl: explicitBaseUrl || "https://api.openai.com/v1",
-      model: explicitModel || "gpt-4.1-mini",
-      apiKey: openaiKey,
+      baseUrl,
+      model: explicitModel || defaultModel,
+      apiKey,
     };
   }
 
-  if (xaiKey) {
-    return {
-      mode: "llm",
-      provider: "openai-compatible",
-      baseUrl: explicitBaseUrl || "https://api.x.ai/v1",
-      model: explicitModel || "grok-3-mini",
-      apiKey: xaiKey,
-    };
-  }
-
-  if (explicitBaseUrl && explicitModel) {
+  if (!explicitProvider && explicitBaseUrl && explicitModel) {
+    const apiKey = resolveEnvKeyForDestination("openai-compatible", explicitBaseUrl, env);
     return {
       mode: "llm",
       provider: "openai-compatible",
       baseUrl: explicitBaseUrl,
       model: explicitModel,
-      apiKey: "",
+      apiKey,
+    };
+  }
+
+  if (!explicitProvider && openaiKey) {
+    const baseUrl = explicitBaseUrl || "https://api.openai.com/v1";
+    return {
+      mode: "llm",
+      provider: "openai-compatible",
+      baseUrl,
+      model: explicitModel || "gpt-4.1-mini",
+      apiKey: resolveEnvKeyForDestination("openai-compatible", baseUrl, env),
+    };
+  }
+
+  if (!explicitProvider && xaiKey) {
+    const baseUrl = explicitBaseUrl || "https://api.x.ai/v1";
+    return {
+      mode: "llm",
+      provider: "openai-compatible",
+      baseUrl,
+      model: explicitModel || "grok-3-mini",
+      apiKey: resolveEnvKeyForDestination("openai-compatible", baseUrl, env),
     };
   }
 
@@ -177,8 +222,74 @@ function detectInitialConfig(): RuntimeMapperConfig {
   };
 }
 
+const VALID_MODES = new Set<string>(MAPPER_MODES);
+const VALID_PROVIDERS = new Set<string>(MAPPER_PROVIDERS);
+
 export class DialogueMapperEngine {
-  private config: RuntimeMapperConfig = detectInitialConfig();
+  private readonly dataDir: string;
+  private readonly configFile: string;
+  private config: RuntimeMapperConfig;
+
+  constructor(dataDir?: string, env: NodeJS.ProcessEnv = process.env) {
+    this.dataDir = dataDir ? path.resolve(dataDir) : DEFAULT_DATA_DIR;
+    this.configFile = path.join(this.dataDir, "mapper-config.json");
+    this.config = this.loadPersistedConfig(env) ?? detectInitialConfig(env);
+  }
+
+  private loadPersistedConfig(
+    env: NodeJS.ProcessEnv
+  ): RuntimeMapperConfig | null {
+    try {
+      if (!fs.existsSync(this.configFile)) return null;
+      const raw = JSON.parse(fs.readFileSync(this.configFile, "utf8")) as Record<
+        string,
+        unknown
+      >;
+      if (
+        typeof raw?.mode !== "string" ||
+        !VALID_MODES.has(raw.mode) ||
+        typeof raw?.provider !== "string" ||
+        !VALID_PROVIDERS.has(raw.provider) ||
+        typeof raw?.baseUrl !== "string" ||
+        typeof raw?.model !== "string"
+      ) {
+        return null;
+      }
+      const mode = raw.mode as RuntimeMapperConfig["mode"];
+      const provider = raw.provider as RuntimeMapperConfig["provider"];
+      const baseUrl = raw.baseUrl.trim();
+      const model = raw.model.trim();
+      return {
+        mode,
+        provider,
+        baseUrl,
+        model,
+        // Never read API keys from disk; re-bind strictly from destination-matched env vars.
+        apiKey: resolveEnvKeyForDestination(provider, baseUrl, env),
+      };
+    } catch (err) {
+      console.warn("[mapper] Failed to load persisted mapper config:", err);
+      return null;
+    }
+  }
+
+  private persistConfig(): void {
+    try {
+      fs.mkdirSync(this.dataDir, { recursive: true });
+      // Persist only non-secret config; runtime API keys stay in memory only.
+      const payload = {
+        mode: this.config.mode,
+        provider: this.config.provider,
+        baseUrl: this.config.baseUrl,
+        model: this.config.model,
+      };
+      const tmp = `${this.configFile}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
+      fs.renameSync(tmp, this.configFile);
+    } catch (err) {
+      console.warn("[mapper] Failed to persist mapper config:", err);
+    }
+  }
 
   getPublicConfig(): MapperConfigInfo {
     return {
@@ -220,6 +331,7 @@ export class DialogueMapperEngine {
     } else if (destinationChanged) {
       this.config.apiKey = resolveEnvKeyForDestination(nextProvider, nextBaseUrl);
     }
+    this.persistConfig();
     return this.getPublicConfig();
   }
 
@@ -719,7 +831,8 @@ export async function discoverLocalModels(
 
 function resolveEnvKeyForDestination(
   provider: RuntimeMapperConfig["provider"],
-  baseUrl: string
+  baseUrl: string,
+  env: NodeJS.ProcessEnv = process.env
 ): string {
   let parsed: URL;
   try {
@@ -732,15 +845,15 @@ function resolveEnvKeyForDestination(
   }
   if (provider === "anthropic") {
     return parsed.hostname === "api.anthropic.com"
-      ? process.env.ANTHROPIC_API_KEY || ""
+      ? env.ANTHROPIC_API_KEY || ""
       : "";
   }
   if (provider === "openai-compatible") {
     if (parsed.hostname === "api.openai.com") {
-      return process.env.OPENAI_API_KEY || "";
+      return env.OPENAI_API_KEY || "";
     }
     if (parsed.hostname === "api.x.ai") {
-      return process.env.XAI_API_KEY || "";
+      return env.XAI_API_KEY || "";
     }
   }
   return "";

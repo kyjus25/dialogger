@@ -10,7 +10,11 @@ import {
   wordsToDiarizedTurns,
 } from "../server/lib/speech";
 import { createDiarizationWindowContext, SessionStore } from "../server/lib/store";
-import { DialogueMapperEngine, discoverLocalModels } from "../server/lib/mapper";
+import {
+  detectInitialConfig,
+  DialogueMapperEngine,
+  discoverLocalModels,
+} from "../server/lib/mapper";
 import { detectMapperPreset, isLocalHttpUrl } from "../shared/mapper-options";
 import {
   buildMappingUserPrompt,
@@ -46,6 +50,14 @@ afterAll(() => {
 function createIsolatedStore(): SessionStore {
   const dir = fs.mkdtempSync(path.join(testDataDir, "store-"));
   return new SessionStore(dir);
+}
+
+function createIsolatedMapper(env?: NodeJS.ProcessEnv): {
+  mapper: DialogueMapperEngine;
+  dir: string;
+} {
+  const dir = fs.mkdtempSync(path.join(testDataDir, "mapper-"));
+  return { mapper: new DialogueMapperEngine(dir, env), dir };
 }
 
 describe("wordsToDiarizedTurns", () => {
@@ -602,7 +614,7 @@ describe("SessionStore & Heuristic Conklin Mapper", () => {
 
 describe("DialogueMapperEngine credential binding (S1)", () => {
   it("clears stored API key when destination host changes or uses a spoofed prefix", () => {
-    const mapper = new DialogueMapperEngine();
+    const { mapper } = createIsolatedMapper({});
     mapper.updateConfig({
       mode: "llm",
       provider: "openai-compatible",
@@ -617,6 +629,48 @@ describe("DialogueMapperEngine credential binding (S1)", () => {
       baseUrl: "https://api.openai.com.attacker.invalid/v1",
     });
     expect(mapper.getPublicConfig().hasApiKey).toBe(false);
+  });
+
+  it("honors DIALOGGER_LLM_PROVIDER=heuristic even when API keys are set", () => {
+    const cfg = detectInitialConfig({
+      DIALOGGER_LLM_PROVIDER: "heuristic",
+      OPENAI_API_KEY: "sk-openai",
+      XAI_API_KEY: "xai-key",
+      ANTHROPIC_API_KEY: "sk-ant",
+    });
+    expect(cfg.mode).toBe("heuristic");
+    expect(cfg.provider).toBe("heuristic");
+    expect(cfg.apiKey).toBe("");
+  });
+
+  it("persists non-secret mapper config across restarts without writing API keys to disk", () => {
+    const { mapper, dir } = createIsolatedMapper({});
+    mapper.updateConfig({
+      mode: "llm",
+      provider: "openai-compatible",
+      baseUrl: "http://localhost:11434/v1",
+      model: "qwen3:8b",
+      apiKey: "sk-runtime-only-secret",
+    });
+
+    const onDisk = fs.readFileSync(path.join(dir, "mapper-config.json"), "utf8");
+    expect(onDisk).not.toContain("sk-runtime-only-secret");
+    expect(JSON.parse(onDisk)).toEqual({
+      mode: "llm",
+      provider: "openai-compatible",
+      baseUrl: "http://localhost:11434/v1",
+      model: "qwen3:8b",
+    });
+
+    // Fresh instance against the same dataDir restores the saved preset/model without the runtime key
+    const reloaded = new DialogueMapperEngine(dir, {});
+    expect(reloaded.getPublicConfig()).toMatchObject({
+      mode: "llm",
+      provider: "openai-compatible",
+      baseUrl: "http://localhost:11434/v1",
+      model: "qwen3:8b",
+      hasApiKey: false,
+    });
   });
 });
 
