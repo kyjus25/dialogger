@@ -5,6 +5,8 @@ import type {
   DemoStartRequest,
   DemoStartResponse,
   ErrorResponse,
+  ImportTranscriptRequest,
+  ImportTranscriptResponse,
   JobStartedResponse,
   LocalModelsResponse,
   LoginResponse,
@@ -112,6 +114,13 @@ export const api = {
       sessionUrl(sessionId, "/turns"),
       json("POST", { turn: { source: "manual", ...turn }, autoMap })
     );
+  },
+
+  importTranscript(
+    sessionId: string,
+    body: ImportTranscriptRequest
+  ): Promise<ImportTranscriptResponse> {
+    return req(sessionUrl(sessionId, "/transcript"), json("POST", body));
   },
 
   updateTurnSpeaker(

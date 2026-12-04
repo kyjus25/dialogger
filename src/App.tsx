@@ -91,6 +91,7 @@ export function App() {
 
   const micRef = useRef<LiveMicController | null>(null);
   const uploadInputRef = useRef<HTMLInputElement>(null);
+  const transcriptInputRef = useRef<HTMLInputElement>(null);
   const pendingClientJobsRef = useRef<Set<string>>(new Set());
 
   const patchSessionLive = useCallback(
@@ -552,6 +553,69 @@ export function App() {
     }
   };
 
+  const handleUploadTranscript = async (file: File) => {
+    if (!session) return;
+    if (file.size > 5 * 1024 * 1024) {
+      reportError("Transcript", "Transcript file must be 5 MB or smaller.");
+      return;
+    }
+
+    let text: string;
+    try {
+      text = await file.text();
+    } catch (err) {
+      reportError("Transcript", err);
+      return;
+    }
+    if (!text.trim()) {
+      reportError("Transcript", "The selected transcript file is empty.");
+      return;
+    }
+
+    const baseTitle = file.name.replace(/\.[^.]+$/, "").trim() || "Imported Transcript";
+    let targetSession = session;
+
+    try {
+      if (session.turns.length > 0 || session.nodes.length > 0 || session.audio) {
+        const { session: created } = await api.createSession({
+          title: baseTitle,
+          autoMap: session.autoMap,
+        });
+        targetSession = created;
+        showSession(created);
+        setSelectedNodeId(null);
+        setHighlightedNodeIds(new Set());
+        setActiveSpeakerFilter(null);
+        setLens("all");
+        await invalidateSessions();
+      } else if (
+        session.title === "New Dialogue Map" ||
+        session.title === "Untitled Dialogue Map"
+      ) {
+        const { session: renamed } = await api.updateSession(session.id, {
+          title: baseTitle,
+        });
+        targetSession = renamed;
+        cacheSession(renamed);
+      }
+
+      const res = await api.importTranscript(targetSession.id, {
+        text,
+        filename: file.name,
+        autoMap: targetSession.autoMap,
+      });
+      cacheSession(res.session);
+      await invalidateSessions();
+      pushInbox({
+        severity: "info",
+        source: "Transcript",
+        message: `Imported ${res.added.length} turn${res.added.length === 1 ? "" : "s"} from ${file.name}.`,
+      });
+    } catch (err) {
+      reportError("Transcript", err);
+    }
+  };
+
   const handleImportYouTube = async (params: {
     url: string;
     startSec?: number;
@@ -759,7 +823,7 @@ export function App() {
         inert={isSwitching}
         aria-busy={isSwitching}
       >
-        {/* Hidden input for empty-state upload CTA */}
+        {/* Hidden inputs for empty-state upload CTAs */}
         <input
           ref={uploadInputRef}
           type="file"
@@ -768,6 +832,17 @@ export function App() {
           onChange={(e) => {
             const f = e.target.files?.[0];
             if (f) void handleUploadAudio(f);
+            e.target.value = "";
+          }}
+        />
+        <input
+          ref={transcriptInputRef}
+          type="file"
+          accept=".txt,.vtt,.srt,.md,.json,text/plain,text/vtt,text/markdown,application/json"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) void handleUploadTranscript(f);
             e.target.value = "";
           }}
         />
@@ -931,6 +1006,7 @@ export function App() {
                 }
                 onStartDemo={() => void handleToggleDemo()}
                 onTriggerUpload={() => uploadInputRef.current?.click()}
+                onTriggerTranscriptUpload={() => transcriptInputRef.current?.click()}
                 onOpenYouTube={() => openPanel("youtube")}
               />
             ) : (

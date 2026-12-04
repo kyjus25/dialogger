@@ -21,6 +21,7 @@ import {
   CONKLIN_DIALOGUE_MAPPING_SYSTEM_PROMPT,
 } from "../server/lib/prompt";
 import { isValidYouTubeUrl, parseDownloadProgress } from "../server/lib/youtube";
+import { parseTranscript } from "../server/lib/transcript";
 import { AppendTurnsRequestSchema, IBISOpBatchSchema } from "../shared/schemas/contracts";
 import { SessionSSEEventSchema } from "../shared/schemas/events";
 import { toOpenApiComponents } from "../shared/schemas/registry";
@@ -735,6 +736,128 @@ describe("Mapper presets & local model discovery", () => {
     }) as typeof fetch);
     expect(fetched).toBe(false);
     expect(remoteRes.reachable).toBe(false);
+  });
+});
+
+describe("parseTranscript", () => {
+  it("parses WebVTT with voice tags, strips markup, and merges split same-speaker cues", () => {
+    const vtt = [
+      "WEBVTT",
+      "Kind: captions",
+      "",
+      "00:00:01.000 --> 00:00:03.200",
+      "<v Alice>Should we migrate to",
+      "",
+      "00:00:03.400 --> 00:00:05.800",
+      "<v Alice>Postgres this quarter?</v>",
+      "",
+      "00:00:06.000 --> 00:00:09.500",
+      "Bob: <i>Yes, it removes our sync bottleneck.</i>",
+    ].join("\n");
+
+    const res = parseTranscript(vtt, "meeting.vtt");
+    expect(res.format).toBe("vtt");
+    expect(res.turns).toEqual([
+      {
+        speakerChannel: 1,
+        speakerName: "Alice",
+        text: "Should we migrate to Postgres this quarter?",
+        startSec: 1,
+        endSec: 5.8,
+        source: "file",
+      },
+      {
+        speakerChannel: 2,
+        speakerName: "Bob",
+        text: "Yes, it removes our sync bottleneck.",
+        startSec: 6,
+        endSec: 9.5,
+        source: "file",
+      },
+    ]);
+  });
+
+  it("parses SRT subtitles without speaker labels", () => {
+    const srt = [
+      "1",
+      "00:00:00,500 --> 00:00:03,000",
+      "We should not go outside.",
+      "",
+      "2",
+      "00:00:04,000 --> 00:00:06,250",
+      "It is snowing.",
+    ].join("\n");
+
+    const res = parseTranscript(srt, "clip.srt");
+    expect(res.format).toBe("srt");
+    expect(res.turns).toHaveLength(2);
+    expect(res.turns[0]).toMatchObject({
+      speakerChannel: 1,
+      speakerName: undefined,
+      text: "We should not go outside.",
+      startSec: 0.5,
+      endSec: 3,
+    });
+    expect(res.turns[1]).toMatchObject({
+      speakerChannel: 1,
+      text: "It is snowing.",
+      startSec: 4,
+      endSec: 6.25,
+    });
+  });
+
+  it("parses timestamped, Otter two-line, speaker-only, and plain-text transcripts", () => {
+    const mixed = [
+      "# Planning Call",
+      "",
+      "[00:01:10] Alice: How should we handle offline caching?",
+      "",
+      "Bob  01:18",
+      "We could store snapshots in SQLite.",
+      "",
+      "- **Alice** [01:25–01:30]: Good idea, let's test memory usage.",
+      "",
+      "Carol: My concern is migration complexity",
+      "for existing users.",
+    ].join("\n");
+
+    const res = parseTranscript(mixed, "planning.md");
+    expect(res.format).toBe("text");
+    expect(res.turns.map((t) => [t.speakerName, t.startSec, t.text])).toEqual([
+      ["Alice", 70, "How should we handle offline caching?"],
+      ["Bob", 78, "We could store snapshots in SQLite."],
+      ["Alice", 85, "Good idea, let's test memory usage."],
+      ["Carol", undefined, "My concern is migration complexity for existing users."],
+    ]);
+    // Alice stays on speakerChannel 1 across appearances
+    expect(res.turns[0].speakerChannel).toBe(1);
+    expect(res.turns[2].speakerChannel).toBe(1);
+    expect(res.turns[1].speakerChannel).toBe(2);
+    expect(res.turns[3].speakerChannel).toBe(3);
+
+    // Plain text with neither timestamps nor speakers
+    const plain = parseTranscript("First line of notes.\n\nSecond line of notes.", "notes.txt");
+    expect(plain.turns).toHaveLength(2);
+    expect(plain.turns.every((t) => t.speakerChannel === 1 && t.speakerName === undefined)).toBe(true);
+  });
+
+  it("parses JSON session bundles and turn arrays", () => {
+    const bundle = JSON.stringify({
+      speakers: [{ id: "speaker_1", name: "Maya" }],
+      turns: [{ speakerId: "speaker_1", text: "Let's ship it.", startSec: 2.5, endSec: 4 }],
+    });
+    const res = parseTranscript(bundle, "session.json");
+    expect(res.format).toBe("json");
+    expect(res.turns).toEqual([
+      {
+        speakerChannel: 1,
+        speakerName: "Maya",
+        text: "Let's ship it.",
+        startSec: 2.5,
+        endSec: 4,
+        source: "file",
+      },
+    ]);
   });
 });
 

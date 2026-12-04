@@ -253,6 +253,27 @@ export const AppendTurnsResponseSchema = named(
 );
 export type AppendTurnsResponse = z.infer<typeof AppendTurnsResponseSchema>;
 
+export const ImportTranscriptRequestSchema = named(
+  "ImportTranscriptRequest",
+  z.object({
+    text: z.string().min(1).max(5_000_000),
+    filename: z.string().max(240).optional(),
+    autoMap: z.boolean().optional(),
+  }),
+  "Raw transcript text (.txt, .vtt, .srt, .md, or .json) to parse into turns."
+);
+export type ImportTranscriptRequest = z.infer<typeof ImportTranscriptRequestSchema>;
+
+export const ImportTranscriptResponseSchema = named(
+  "ImportTranscriptResponse",
+  z.object({
+    added: z.array(TranscriptTurnSchema),
+    format: z.enum(["vtt", "srt", "json", "text"]),
+    session: DialogueSessionSchema,
+  })
+);
+export type ImportTranscriptResponse = z.infer<typeof ImportTranscriptResponseSchema>;
+
 export const UpdateTurnRequestSchema = named(
   "UpdateTurnRequest",
   z.object({
