@@ -11,6 +11,10 @@ import {
 } from "../server/lib/speech";
 import { createDiarizationWindowContext, SessionStore } from "../server/lib/store";
 import { DialogueMapperEngine } from "../server/lib/mapper";
+import {
+  buildMappingUserPrompt,
+  CONKLIN_DIALOGUE_MAPPING_SYSTEM_PROMPT,
+} from "../server/lib/prompt";
 import { isValidYouTubeUrl, parseDownloadProgress } from "../server/lib/youtube";
 import { AppendTurnsRequestSchema, IBISOpBatchSchema } from "../shared/schemas/contracts";
 import { SessionSSEEventSchema } from "../shared/schemas/events";
@@ -150,10 +154,10 @@ describe("SessionStore & Heuristic Conklin Mapper", () => {
     expect(store.getSession(session.id)!.nodes.map((n) => n.id)).toEqual(["q1"]);
   });
 
-  it("surfaces implicit question before attaching an orphan idea and detects speaker names", () => {
+  it("does not fabricate a root question before one is provided and still detects speaker names", () => {
     const store = createIsolatedStore();
     const mapper = new DialogueMapperEngine();
-    const session = store.createSession({ title: "Database Migration" });
+    const session = store.createSession({ title: "New Dialogue Map" });
     const turns = store.appendTurns(session.id, [
       {
         speakerChannel: 1,
@@ -177,10 +181,78 @@ describe("SessionStore & Heuristic Conklin Mapper", () => {
 
     const updated = store.getSession(session.id)!;
     expect(updated.speakers.find((s) => s.id === "speaker_1")?.name).toBe("Maya");
-    expect(updated.nodes.some((n) => n.type === "question")).toBe(true);
-    expect(updated.nodes.some((n) => n.type === "idea")).toBe(true);
-    expect(updated.nodes.some((n) => n.type === "con")).toBe(true);
-    expect(updated.nodes.some((n) => n.type === "decision")).toBe(true);
+    expect(updated.nodes.some((n) => n.type === "question")).toBe(false);
+    const idea = updated.nodes.find((n) => n.type === "idea");
+    const con = updated.nodes.find((n) => n.type === "con");
+    const decision = updated.nodes.find((n) => n.type === "decision");
+    expect(idea?.parentId).toBeNull();
+    expect(con?.parentId).toBe(idea?.id);
+    expect(decision?.parentId).toBe(idea?.id);
+  });
+
+  it("filters social small talk and attaches follow-up notes to the most recent idea", () => {
+    const store = createIsolatedStore();
+    const mapper = new DialogueMapperEngine();
+    const session = store.createSession({ title: "New Dialogue Map" });
+    const turns = store.appendTurns(session.id, [
+      { speakerChannel: 1, text: "How are you today?", source: "live" },
+      { speakerChannel: 1, text: "Can you hear me?", source: "live" },
+      { speakerChannel: 1, text: "I think it's hot.", source: "live" },
+      { speakerChannel: 1, text: "We should not go outside.", source: "live" },
+      { speakerChannel: 1, text: "It is snowing.", source: "live" },
+    ]);
+
+    const batch = mapper.runHeuristicMapper(session, turns);
+    store.applyMapOps(session.id, batch);
+
+    const updated = store.getSession(session.id)!;
+    expect(updated.nodes.some((n) => n.type === "question")).toBe(false);
+    const hotNote = updated.nodes.find((n) => /hot/i.test(n.label));
+    const idea = updated.nodes.find((n) => /not go outside/i.test(n.label));
+    const snowNote = updated.nodes.find((n) => /snowing/i.test(n.label));
+    expect(hotNote?.type).toBe("note");
+    expect(hotNote?.parentId).toBeNull();
+    expect(idea?.type).toBe("idea");
+    expect(idea?.parentId).toBeNull();
+    expect(snowNote?.type).toBe("note");
+    expect(snowNote?.parentId).toBe(idea?.id);
+    // Small talk turns are marked mapped so they don't pile up as unmapped
+    expect(updated.turns.every((t) => t.mapped)).toBe(true);
+  });
+
+  it("shifts and reclassifies provisional nodes when later context arrives and ignores unknown move targets", () => {
+    const store = createIsolatedStore();
+    const session = store.createSession({ title: "Outdoor Plans" });
+
+    // Turn 1 arrives before any idea exists -> placed provisionally as a root note
+    store.applyMapOps(session.id, {
+      actor: "model",
+      ops: [
+        { op: "add_node", id: "n-hot", type: "note", label: "It is hot outside", parentId: null },
+      ],
+    });
+
+    // Turn 2 introduces the idea and shifts the provisional note into a Pro under it
+    store.applyMapOps(session.id, {
+      actor: "model",
+      ops: [
+        { op: "add_node", id: "i-stay", type: "idea", label: "We should not go outside", parentId: null },
+        { op: "update_node", id: "n-hot", type: "pro" },
+        { op: "move_node", id: "n-hot", parentId: "i-stay", relationLabel: "supports" },
+        // Bogus non-null parentId must be ignored rather than detaching n-hot to root
+        { op: "move_node", id: "n-hot", parentId: "does-not-exist" },
+      ],
+    });
+
+    const updated = store.getSession(session.id)!;
+    const shifted = updated.nodes.find((n) => n.id === "n-hot");
+    expect(shifted?.type).toBe("pro");
+    expect(shifted?.parentId).toBe("i-stay");
+    expect(shifted?.relationLabel).toBe("supports");
+
+    // Prompt exposes move_node and guides contextual shifting without boilerplate roots
+    expect(CONKLIN_DIALOGUE_MAPPING_SYSTEM_PROMPT).toContain('"op": "move_node"');
+    expect(buildMappingUserPrompt(updated, [])).toContain('rel="supports"');
   });
 
   it("emits add_host_context in heuristic mode for moderator format/rules and skips sponsor reads (S6)", () => {

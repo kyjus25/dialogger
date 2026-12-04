@@ -1085,8 +1085,9 @@ export class SessionStore {
         case "move_node": {
           const node = nodeMap.get(op.id);
           if (!node) break;
-          const nextParent =
-            op.parentId && nodeMap.has(op.parentId) ? op.parentId : null;
+          // Non-null parentId that doesn't exist is a bad reference (not a request to detach to root)
+          if (op.parentId !== null && !nodeMap.has(op.parentId)) break;
+          const nextParent = op.parentId;
           if (!wouldCreateCycle(node.id, nextParent)) {
             node.parentId = nextParent;
             const parent = nextParent ? nodeMap.get(nextParent) ?? null : null;

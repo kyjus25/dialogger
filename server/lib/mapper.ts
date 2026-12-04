@@ -422,27 +422,11 @@ export class DialogueMapperEngine {
       return null;
     };
 
-    const ensureRootQuestion = (turn: TranscriptTurn): string => {
-      const existingQ = lastOfType("question");
-      if (existingQ) return existingQ;
-      const qId = makeId("q");
-      const label =
-        session.rootFocus ||
-        (session.title && session.title !== "Untitled Dialogue Map"
-          ? `How should we approach ${session.title}?`
-          : "What is the core question we need to resolve?");
-      ops.push({
-        op: "add_node",
-        id: qId,
-        type: "question",
-        label,
-        parentId: null,
-        relationLabel: "root",
-        turnIds: [turn.id],
-        speakerIds: [turn.speakerId],
-      });
-      virtualNodes.push({ id: qId, type: "question", parentId: null });
-      return qId;
+    const lastOfTypes = (types: readonly IBISNode["type"][]) => {
+      for (let i = virtualNodes.length - 1; i >= 0; i--) {
+        if (types.includes(virtualNodes[i].type)) return virtualNodes[i].id;
+      }
+      return null;
     };
 
     const handledTurnIds = new Set<string>();
@@ -474,11 +458,12 @@ export class DialogueMapperEngine {
         const distilled = distillLabel(sentence);
         if (!distilled) continue;
 
-        // Skip pure marketing / sponsor reads (mark handled so they aren't re-evaluated)
+        // Skip pure marketing / sponsor reads and social small talk (mark handled so they aren't re-evaluated)
         if (
           /\b(subscribe to our|promo code|discount code|check out our sponsor|brought to you by|use code)\b/.test(
             lower
-          )
+          ) ||
+          isSmallTalk(lower)
         ) {
           handledTurnIds.add(turn.id);
           continue;
@@ -530,7 +515,7 @@ export class DialogueMapperEngine {
           );
 
         if (isDecision) {
-          const parentId = lastOfType("idea") || ensureRootQuestion(turn);
+          const parentId = lastOfType("idea") || lastOfType("question");
           const id = makeId("d");
           ops.push({
             op: "add_node",
@@ -538,16 +523,13 @@ export class DialogueMapperEngine {
             type: "decision",
             label: distilled,
             parentId,
-            relationLabel: "decides",
+            relationLabel: parentId ? "decides" : "root",
             turnIds: [turn.id],
             speakerIds: [turn.speakerId],
           });
           virtualNodes.push({ id, type: "decision", parentId });
         } else if (isQuestion) {
-          const parentId =
-            virtualNodes.length === 0
-              ? null
-              : lastOfType("con") || lastOfType("idea") || lastOfType("question");
+          const parentId = lastOfTypes(["con", "idea", "question"]);
           const id = makeId("q");
           const qLabel = distilled.endsWith("?") ? distilled : `${distilled}?`;
           ops.push({
@@ -562,7 +544,7 @@ export class DialogueMapperEngine {
           });
           virtualNodes.push({ id, type: "question", parentId });
         } else if (isCon) {
-          const parentId = lastOfType("idea") || ensureRootQuestion(turn);
+          const parentId = lastOfType("idea") || lastOfType("question");
           const id = makeId("c");
           ops.push({
             op: "add_node",
@@ -570,13 +552,13 @@ export class DialogueMapperEngine {
             type: "con",
             label: distilled,
             parentId,
-            relationLabel: "objects to",
+            relationLabel: parentId ? "objects to" : "root",
             turnIds: [turn.id],
             speakerIds: [turn.speakerId],
           });
           virtualNodes.push({ id, type: "con", parentId });
         } else if (isPro) {
-          const parentId = lastOfType("idea") || ensureRootQuestion(turn);
+          const parentId = lastOfType("idea") || lastOfType("question");
           const id = makeId("p");
           ops.push({
             op: "add_node",
@@ -584,30 +566,29 @@ export class DialogueMapperEngine {
             type: "pro",
             label: distilled,
             parentId,
-            relationLabel: "supports",
+            relationLabel: parentId ? "supports" : "root",
             turnIds: [turn.id],
             speakerIds: [turn.speakerId],
           });
           virtualNodes.push({ id, type: "pro", parentId });
         } else if (isConfirmation) {
-          const parentId =
-            lastOfType("idea") ||
-            lastOfType("question") ||
-            ensureRootQuestion(turn);
-          const id = makeId("p");
-          ops.push({
-            op: "add_node",
-            id,
-            type: "pro",
-            label: distilled,
-            parentId,
-            relationLabel: "supports",
-            turnIds: [turn.id],
-            speakerIds: [turn.speakerId],
-          });
-          virtualNodes.push({ id, type: "pro", parentId });
+          const parentId = lastOfTypes(["idea", "question"]);
+          if (parentId) {
+            const id = makeId("p");
+            ops.push({
+              op: "add_node",
+              id,
+              type: "pro",
+              label: distilled,
+              parentId,
+              relationLabel: "supports",
+              turnIds: [turn.id],
+              speakerIds: [turn.speakerId],
+            });
+            virtualNodes.push({ id, type: "pro", parentId });
+          }
         } else if (isIdea) {
-          const parentId = ensureRootQuestion(turn);
+          const parentId = lastOfType("question");
           const id = makeId("i");
           ops.push({
             op: "add_node",
@@ -615,14 +596,13 @@ export class DialogueMapperEngine {
             type: "idea",
             label: distilled,
             parentId,
-            relationLabel: "answers",
+            relationLabel: parentId ? "answers" : "root",
             turnIds: [turn.id],
             speakerIds: [turn.speakerId],
           });
           virtualNodes.push({ id, type: "idea", parentId });
         } else if (sentence.split(/\s+/).length >= 3) {
-          const parentId =
-            lastOfType("question") || lastOfType("idea") || ensureRootQuestion(turn);
+          const parentId = lastOfTypes(["idea", "question"]);
           const id = makeId("n");
           ops.push({
             op: "add_node",
@@ -630,7 +610,7 @@ export class DialogueMapperEngine {
             type: "note",
             label: distilled,
             parentId,
-            relationLabel: "context",
+            relationLabel: parentId ? "context" : "root",
             turnIds: [turn.id],
             speakerIds: [turn.speakerId],
           });
@@ -704,6 +684,13 @@ function resolveEnvKeyForDestination(
     }
   }
   return "";
+}
+
+function isSmallTalk(lower: string): boolean {
+  const cleaned = lower.replace(/[.!?,;]+$/g, "").trim();
+  return /^(?:(?:hi|hello|hey)(?:\s+(?:there|everyone|everybody|all|folks|guys|team))?|good\s+(?:morning|afternoon|evening|night)(?:\s+(?:everyone|everybody|all|folks|guys))?|how\s+(?:are\s+you(?:\s+(?:doing|all|guys))?(?:\s+today)?|have\s+you\s+been|is\s+it\s+going|'?s\s+it\s+going|'?s\s+your\s+(?:day|week|weekend)(?:\s+going)?)|what'?s\s+up|nice\s+to\s+(?:meet|see)\s+you(?:\s+(?:all|again|too))?|great\s+to\s+(?:meet|see)\s+you(?:\s+(?:all|again))?|good\s+to\s+see\s+you(?:\s+(?:all|again))?|glad\s+to\s+be\s+here|thanks?\s+for\s+(?:having\s+me|joining(?:\s+us)?|coming)|i'?m\s+(?:doing\s+)?(?:good|great|well|fine)(?:,?\s+thanks?)?|doing\s+(?:good|great|well|fine)|can\s+you\s+hear\s+me(?:\s+(?:okay|ok|now|clearly))?|is\s+my\s+mic(?:rophone)?\s+(?:on|working)|mic\s+check|sound\s+check|testing(?:,?\s+(?:one\s+two(?:\s+three)?|1\s+2(?:\s+3)?|mic))?)$/.test(
+    cleaned
+  );
 }
 
 function classifyHostContext(
