@@ -16,6 +16,15 @@ import {
   discoverLocalModels,
   mergeConsecutiveSpeakerTurns,
 } from "../server/lib/mapper";
+import {
+  planTranscriptFixWindows,
+  runProgressiveTranscriptFix,
+  type TranscriptFixMapper,
+} from "../server/lib/transcript-fix";
+import {
+  applyDiarizationToTurns,
+  pickSpeakerSlot,
+} from "../server/lib/rediarize";
 import { detectMapperPreset, isLocalHttpUrl } from "../shared/mapper-options";
 import {
   buildMappingUserPrompt,
@@ -1011,6 +1020,283 @@ describe("parseTranscript", () => {
     expect(fullMerged[0].text).toBe(
       "like it's uh wild yeah, yeah. It's been so hard. It's been so hard to juggle all of this for so long."
     );
+  });
+});
+
+describe("progressive transcript fix", () => {
+  function appendAlternatingTurns(
+    store: SessionStore,
+    sessionId: string,
+    count: number
+  ): TranscriptTurn[] {
+    return store.appendTurns(
+      sessionId,
+      Array.from({ length: count }, (_, i) => ({
+        speakerChannel: i % 2 === 0 ? 1 : 2,
+        text: `turn ${i} unique word ${i}`,
+        startSec: i,
+        endSec: i + 0.8,
+        source: "file" as const,
+      }))
+    );
+  }
+
+  it("plans overlapping windows that cover every turn index", () => {
+    for (const total of [0, 1, 2, 19, 20, 21, 25, 40, 100, 500]) {
+      const turns = Array.from({ length: total }, (_, i) => ({
+        text: `turn ${i} ${"x".repeat(40)}`,
+      }));
+      const windows = planTranscriptFixWindows(turns);
+      const covered = new Set<number>();
+      for (const window of windows) {
+        expect(window.end).toBeGreaterThan(window.start);
+        for (let i = window.start; i < window.end; i++) covered.add(i);
+      }
+      expect(covered.size).toBe(total);
+      for (let i = 1; i < windows.length; i++) {
+        expect(windows[i].start).toBeGreaterThan(windows[i - 1].start);
+      }
+      if (total === 0) expect(windows).toHaveLength(0);
+    }
+  });
+
+  it("keeps a short transcript in one call instead of splitting it at 20 turns", () => {
+    const turns = Array.from({ length: 25 }, (_, i) => ({ text: `turn ${i}` }));
+    expect(planTranscriptFixWindows(turns)).toEqual([{ start: 0, end: 25 }]);
+  });
+
+  it("honors the character budget only after the minimum window size", () => {
+    const turns = Array.from({ length: 30 }, (_, i) => ({
+      text: `${i} ${"x".repeat(500)}`,
+    }));
+    const windows = planTranscriptFixWindows(turns, {
+      minTurns: 5,
+      maxTurns: 30,
+      maxChars: 2000,
+      overlap: 2,
+    });
+    expect(windows[0]).toEqual({ start: 0, end: 7 });
+    const covered = new Set<number>();
+    for (const window of windows) {
+      for (let i = window.start; i < window.end; i++) covered.add(i);
+    }
+    expect(covered.size).toBe(30);
+  });
+
+  it("reassigns every turn when the whole-transcript audit detects one speaker", async () => {
+    const store = createIsolatedStore();
+    const session = store.createSession({ title: "Monologue" });
+    appendAlternatingTurns(store, session.id, 25);
+    const windowCalls: number[] = [];
+    const mapper: TranscriptFixMapper = {
+      canRunLLM: () => true,
+      detectSingleSpeaker: async () => ({
+        singleSpeaker: true,
+        speakerId: "speaker_1",
+      }),
+      detectDiarizationFixesForWindow: async (_session, slice) => {
+        windowCalls.push(slice.length);
+        return { reassignments: new Map() };
+      },
+    };
+
+    const outcome = await runProgressiveTranscriptFix({
+      sessionId: session.id,
+      ctrl: new AbortController(),
+      startGen: store.getGeneration(session.id),
+      initialMergedCount: 0,
+      store,
+      mapper,
+      isCurrentJob: () => true,
+    });
+
+    const fixed = store.getSession(session.id)!;
+    expect(fixed.turns).toHaveLength(1);
+    expect(fixed.turns[0].speakerId).toBe("speaker_1");
+    expect(windowCalls).toEqual([]);
+    expect(outcome.mergedCount).toBe(24);
+    expect(outcome.reassignedCount).toBe(12);
+  });
+
+  it("visits every turn without skipping while windows merge as they are applied", async () => {
+    const store = createIsolatedStore();
+    const session = store.createSession({ title: "Long monologue" });
+    const turns = appendAlternatingTurns(store, session.id, 150);
+    const originalTexts = turns.map((t) => t.text);
+    const seenTexts: string[] = [];
+    const messages: string[] = [];
+    store.subscribe(session.id, (event) => {
+      if (event.type === "mapper.status") messages.push(event.message ?? "");
+    });
+    const mapper: TranscriptFixMapper = {
+      canRunLLM: () => true,
+      detectSingleSpeaker: async () => ({ singleSpeaker: false }),
+      detectDiarizationFixesForWindow: async (_session, slice) => {
+        seenTexts.push(...slice.map((t) => t.text));
+        return {
+          reassignments: new Map(slice.map((t) => [t.id, "speaker_1"])),
+        };
+      },
+    };
+
+    const outcome = await runProgressiveTranscriptFix({
+      sessionId: session.id,
+      ctrl: new AbortController(),
+      startGen: store.getGeneration(session.id),
+      initialMergedCount: 0,
+      store,
+      mapper,
+      isCurrentJob: () => true,
+    });
+
+    const fixed = store.getSession(session.id)!;
+    expect(fixed.turns).toHaveLength(1);
+    expect(fixed.turns[0].speakerId).toBe("speaker_1");
+    expect(outcome.beforeCount).toBe(150);
+    expect(outcome.mergedCount).toBe(149);
+    expect(outcome.reassignedCount).toBe(75);
+
+    // Every original turn reached the model, either on its own or inside the text
+    // of a turn merged from it. A shrinking cursor must never skip any of them.
+    const seen = seenTexts.join(" ");
+    for (const text of originalTexts) {
+      expect(seen).toContain(text);
+    }
+
+    // Progress uses the stable snapshot total and only ever moves forward.
+    const progress = messages
+      .map((message) => message.match(/turns (\d+)–(\d+) of (\d+)/))
+      .filter((match): match is RegExpMatchArray => Boolean(match));
+    expect(progress.length).toBeGreaterThan(1);
+    let lastStart = 0;
+    for (const match of progress) {
+      const start = Number(match[1]);
+      const end = Number(match[2]);
+      const total = Number(match[3]);
+      expect(total).toBe(150);
+      expect(start).toBeLessThanOrEqual(end);
+      expect(end).toBeLessThanOrEqual(150);
+      expect(start).toBeGreaterThan(lastStart);
+      lastStart = start;
+    }
+  });
+
+  it("counts unique fixes from the snapshot across overlapping windows", async () => {
+    const store = createIsolatedStore();
+    const session = store.createSession({ title: "Overlapping windows" });
+    appendAlternatingTurns(store, session.id, 150);
+    const mapper: TranscriptFixMapper = {
+      canRunLLM: () => true,
+      detectSingleSpeaker: async () => ({ singleSpeaker: false }),
+      detectDiarizationFixesForWindow: async (_session, slice) => {
+        const reassignments = new Map<string, string>();
+        for (const turn of slice) {
+          const index = Number(turn.text.match(/turn (\d+)/)?.[1]);
+          if (turn.speakerId === "speaker_2" && index % 4 === 1) {
+            reassignments.set(turn.id, "speaker_1");
+          }
+        }
+        return { reassignments };
+      },
+    };
+
+    const outcome = await runProgressiveTranscriptFix({
+      sessionId: session.id,
+      ctrl: new AbortController(),
+      startGen: store.getGeneration(session.id),
+      initialMergedCount: 0,
+      store,
+      mapper,
+      isCurrentJob: () => true,
+    });
+
+    const fixed = store.getSession(session.id)!;
+    expect(outcome.reassignedCount).toBe(38);
+    expect(outcome.mergedCount).toBe(150 - fixed.turns.length);
+    expect(fixed.turns.some((t) => t.speakerId === "speaker_2")).toBe(true);
+  });
+});
+
+describe("re-diarize saved audio", () => {
+  it("picks the diarization slot with the most overlap", () => {
+    const segments = [
+      { start: 0, end: 2, speaker: 1 },
+      { start: 2, end: 4, speaker: 2 },
+    ];
+    expect(pickSpeakerSlot({ startSec: 0.5, endSec: 2.5 }, segments)).toBe(1);
+    expect(pickSpeakerSlot({ startSec: 1.5, endSec: 3.5 }, segments)).toBe(2);
+  });
+
+  it("falls back to the nearest segment when a turn sits in a silence gap", () => {
+    const segments = [
+      { start: 0, end: 2, speaker: 1 },
+      { start: 5, end: 6, speaker: 2 },
+    ];
+    expect(pickSpeakerSlot({ startSec: 10, endSec: 11 }, segments)).toBe(2);
+    expect(pickSpeakerSlot({ startSec: 3.5, endSec: 4 }, segments)).toBe(2);
+  });
+
+  it("relabels turns in place without merging them", () => {
+    const store = createIsolatedStore();
+    const session = store.createSession({ title: "Re-diarize" });
+    store.appendTurns(session.id, [
+      {
+        speakerChannel: 1,
+        text: "first",
+        startSec: 0,
+        endSec: 2,
+        source: "file",
+      },
+      {
+        speakerChannel: 1,
+        text: "second",
+        startSec: 2,
+        endSec: 4,
+        source: "file",
+      },
+      {
+        speakerChannel: 2,
+        text: "third",
+        startSec: 4,
+        endSec: 6,
+        source: "file",
+      },
+    ]);
+
+    const result = applyDiarizationToTurns(
+      store,
+      session.id,
+      [
+        { start: 0, end: 2, speaker: 1 },
+        { start: 2, end: 4, speaker: 2 },
+        { start: 4, end: 6, speaker: 2 },
+      ],
+      new Map([
+        [1, "Maya"],
+        [2, "Devon"],
+      ])
+    );
+
+    const fixed = store.getSession(session.id)!;
+    expect(fixed.turns).toHaveLength(3);
+    expect(fixed.turns.map((turn) => turn.text)).toEqual([
+      "first",
+      "second",
+      "third",
+    ]);
+    expect(fixed.turns.map((turn) => turn.speakerId)).toEqual([
+      "speaker_1",
+      "speaker_2",
+      "speaker_2",
+    ]);
+    expect(fixed.speakers.find((speaker) => speaker.id === "speaker_1")?.name).toBe(
+      "Maya"
+    );
+    expect(result).toEqual({
+      reassignedCount: 1,
+      speakerCount: 2,
+      turnCount: 3,
+    });
   });
 });
 

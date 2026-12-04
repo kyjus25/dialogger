@@ -21,8 +21,10 @@ import {
 import {
   CONKLIN_DIALOGUE_MAPPING_SYSTEM_PROMPT,
   TRANSCRIPT_FIX_SYSTEM_PROMPT,
+  TRANSCRIPT_SPEAKER_AUDIT_SYSTEM_PROMPT,
   buildMappingUserPrompt,
   buildTranscriptFixUserPrompt,
+  buildTranscriptSpeakerAuditUserPrompt,
 } from "./prompt";
 import { z } from "zod";
 
@@ -90,6 +92,12 @@ const TranscriptFixResponseSchema = z.object({
       })
     )
     .default([]),
+});
+
+const SpeakerAuditResponseSchema = z.object({
+  singleSpeaker: z.boolean().default(false),
+  speakerId: z.string().nullable().optional(),
+  summary: z.string().optional(),
 });
 
 function joinTurnTexts(texts: string[]): string {
@@ -483,6 +491,51 @@ export class DialogueMapperEngine {
       }
     }
     return { summary: parsed.summary, reassignments };
+  }
+
+  /**
+   * Audits the whole transcript once to catch a noisy diarization that split a
+   * single narrator into several speakers. Returns the dominant speaker when the
+   * content is one continuous monologue/voiceover, otherwise `singleSpeaker: false`.
+   */
+  async detectSingleSpeaker(
+    session: DialogueSession,
+    signal?: AbortSignal
+  ): Promise<{ singleSpeaker: boolean; speakerId?: string; summary?: string }> {
+    if (!this.canRunLLM() || session.turns.length < 2) {
+      return { singleSpeaker: false };
+    }
+    const validSpeakerIds = new Set(session.speakers.map((s) => s.id));
+    const userPrompt = buildTranscriptSpeakerAuditUserPrompt(session, session.turns);
+    const rawText = await this.callLLM(
+      TRANSCRIPT_SPEAKER_AUDIT_SYSTEM_PROMPT,
+      userPrompt,
+      1200,
+      signal
+    );
+    const parsed = SpeakerAuditResponseSchema.parse(
+      JSON.parse(extractJsonObject(rawText))
+    );
+    if (!parsed.singleSpeaker) {
+      return { singleSpeaker: false, summary: parsed.summary };
+    }
+
+    // Fall back to the speaker with the most turns when the model names an unknown id.
+    const turnCounts = new Map<string, number>();
+    for (const turn of session.turns) {
+      turnCounts.set(turn.speakerId, (turnCounts.get(turn.speakerId) ?? 0) + 1);
+    }
+    const dominantSpeakerId = [...turnCounts.entries()].sort(
+      (a, b) => b[1] - a[1]
+    )[0]?.[0];
+    const speakerId =
+      parsed.speakerId && validSpeakerIds.has(parsed.speakerId)
+        ? parsed.speakerId
+        : dominantSpeakerId;
+    if (!speakerId) {
+      return { singleSpeaker: false, summary: parsed.summary };
+    }
+    return { singleSpeaker: true, speakerId, summary: parsed.summary };
   }
 
   /**

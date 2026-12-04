@@ -9,11 +9,11 @@ import ExternalLink from "lucide-react/icons/external-link";
 import Layers from "lucide-react/icons/layers";
 import Loader2 from "lucide-react/icons/loader-circle";
 import Send from "lucide-react/icons/send";
+import SlidersHorizontal from "lucide-react/icons/sliders-horizontal";
 import Sparkles from "lucide-react/icons/sparkles";
 import UploadCloud from "lucide-react/icons/cloud-upload";
 import Users from "lucide-react/icons/users";
 import Volume2 from "lucide-react/icons/volume-2";
-import WandSparkles from "lucide-react/icons/wand-sparkles";
 import type { DialogueSession, Speaker, TranscriptTurn } from "@shared/schemas/models";
 import { formatTime } from "@/lib/format";
 import { Skeleton } from "@/components/Skeleton";
@@ -28,6 +28,14 @@ const { Component: SessionAudioControls } = lazyWithPreload(() =>
 // The speaker menu only shows once a turn's speaker is clicked; it loads on hover or focus
 const { Component: SpeakerMenu, preloadOnIntent: preloadSpeakerMenu } = lazyWithPreload(() =>
   import("./SpeakerMenu").then((m) => m.SpeakerMenu)
+);
+
+// The header actions popover only shows once opened; it loads on hover or focus
+const {
+  Component: TranscriptActionsMenu,
+  preloadOnIntent: preloadTranscriptActionsMenu,
+} = lazyWithPreload(() =>
+  import("./TranscriptActionsMenu").then((m) => m.TranscriptActionsMenu)
 );
 
 /** Same size as SessionAudioControls with the trim form closed: scrubber, then the button row. */
@@ -111,6 +119,9 @@ interface TranscriptPanelProps {
   onToggleAutoMap: (enabled: boolean) => void;
   onAnalyzeUnmapped: () => void;
   onFixTranscript: () => void;
+  onReDiarize: () => void;
+  onReTranscribe: () => void;
+  onRemap: () => void;
   onDropAudioFile: (file: File) => void;
 }
 
@@ -142,6 +153,9 @@ export function TranscriptPanel({
   onToggleAutoMap,
   onAnalyzeUnmapped,
   onFixTranscript,
+  onReDiarize,
+  onReTranscribe,
+  onRemap,
   onDropAudioFile,
 }: TranscriptPanelProps) {
   const [editingSpeakerId, setEditingSpeakerId] = useState<string | null>(null);
@@ -171,6 +185,7 @@ export function TranscriptPanel({
     session.speakers.map((s) => [s.id, s])
   );
   const unmappedCount = session.turns.filter((t) => !t.mapped).length;
+  const actionsBusy = isTranscribing || fixingTranscript || mapperBusy;
 
   // Scroll highlighted turn into view when user explicitly clicks a map node
   useEffect(() => {
@@ -280,19 +295,60 @@ export function TranscriptPanel({
           </span>
         </div>
 
-        <Tooltip content="Automatically map new diarized turns onto the Conklin Dialogue Map">
-          <label
-            className="inline-flex items-center gap-1.5 text-[11px] font-medium text-stone-600 cursor-pointer select-none"
+        <div className="relative shrink-0">
+          <Menu
+            offsetTop={32}
+            align="right"
+            className="w-72 bg-white border border-stone-200 rounded-xl shadow-lg"
+            trigger={(menuTrigger) => (
+              <Tooltip content="Re-diarize, re-transcribe, fix, or re-map the transcript">
+                <button
+                  type="button"
+                  {...menuTrigger}
+                  {...preloadTranscriptActionsMenu}
+                  className="cursor-pointer inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-stone-200 bg-white text-[11px] font-medium text-stone-700 hover:bg-stone-100 hover:text-stone-900 transition"
+                >
+                  {actionsBusy ? (
+                    <Loader2 className="w-3 h-3 animate-spin text-blue-600" />
+                  ) : (
+                    <SlidersHorizontal className="w-3 h-3 text-stone-500" />
+                  )}
+                  Actions
+                  <ChevronDown className="w-3 h-3 text-stone-400" />
+                </button>
+              </Tooltip>
+            )}
           >
-            <input
-              type="checkbox"
-              checked={session.autoMap}
-              onChange={(e) => onToggleAutoMap(e.target.checked)}
-              className="rounded border-stone-300 text-blue-600 focus:ring-blue-500"
-            />
-            Auto-map
-          </label>
-        </Tooltip>
+            {(close) => (
+              <Suspense fallback={null}>
+                <TranscriptActionsMenu
+                  session={session}
+                  llmEnabled={llmEnabled}
+                  isTranscribing={isTranscribing}
+                  fixingTranscript={fixingTranscript}
+                  mapperBusy={mapperBusy}
+                  onToggleAutoMap={onToggleAutoMap}
+                  onReDiarize={() => {
+                    close();
+                    onReDiarize();
+                  }}
+                  onReTranscribe={() => {
+                    close();
+                    onReTranscribe();
+                  }}
+                  onFixTranscript={() => {
+                    close();
+                    onFixTranscript();
+                  }}
+                  onRemap={() => {
+                    close();
+                    onRemap();
+                  }}
+                />
+              </Suspense>
+            )}
+          </Menu>
+        </div>
       </div>
 
       {/* Attached Audio Player (Synced with Diarized Transcript & Map!) */}
@@ -338,35 +394,9 @@ export function TranscriptPanel({
             <Users className="w-3 h-3" />
             Speakers ({session.speakers.length}/8)
           </span>
-          {session.turns.length >= 2 ? (
-            <Tooltip
-              content={
-                llmEnabled
-                  ? "Merge consecutive speaker lines and use the LLM to fix obvious speaker diarization glitches"
-                  : "Merge consecutive lines from the same speaker (enable an LLM in Settings to also fix diarization glitches)"
-              }
-            >
-              <span className="inline-flex">
-                <button
-                  type="button"
-                  disabled={fixingTranscript || isTranscribing || mapperBusy}
-                  onClick={onFixTranscript}
-                  className="cursor-pointer disabled:cursor-not-allowed inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-stone-200 bg-white text-[11px] font-medium text-stone-700 hover:bg-stone-100 hover:text-stone-900 transition disabled:opacity-45"
-                >
-                  {fixingTranscript ? (
-                    <Loader2 className="w-3 h-3 animate-spin text-blue-600" />
-                  ) : (
-                    <WandSparkles className="w-3 h-3 text-blue-600" />
-                  )}
-                  {fixingTranscript ? "Fixing…" : "Fix transcript"}
-                </button>
-              </span>
-            </Tooltip>
-          ) : (
-            <span className="text-[10px] font-mono-code text-stone-400 truncate max-w-[190px]">
-              {session.speechConfig.diarizationModel}
-            </span>
-          )}
+          <span className="text-[10px] font-mono-code text-stone-400 truncate max-w-[190px]">
+            {session.speechConfig.diarizationModel}
+          </span>
         </div>
 
         {session.speakers.length === 0 ? (
@@ -545,8 +575,8 @@ export function TranscriptPanel({
             </p>
             <p className="text-xs leading-relaxed">
               Start <strong>Live Mic</strong>, drop an audio file here, run the{" "}
-              <strong>Live Demo</strong>, or push turns from an external agent via{" "}
-              <strong>Agent API</strong>.
+              <strong>Live Demo</strong>, or use <strong>Actions → Re-transcribe</strong>{" "}
+              on saved audio.
             </p>
           </div>
         ) : (

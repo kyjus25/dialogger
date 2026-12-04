@@ -232,3 +232,76 @@ ${lines}
 
 Respond with JSON only.`;
 }
+
+export const TRANSCRIPT_SPEAKER_AUDIT_SYSTEM_PROMPT = `You audit speaker diarization for an entire transcript. The speaker labels are machine-generated and often wrong, so ignore them and judge only the words.
+
+Decide whether the transcript is one person speaking or a real back-and-forth between two or more people.
+
+## One speaker
+The text is a continuous first-person narrative: a video voiceover, vlog, lecture, story, solo commentary, or presentation. Short reactions and filler ("yeah", "right") from the same narrator do not make a second speaker.
+
+## Multiple speakers
+There is real turn-taking between different people: one person asks a question and another answers it, people interrupt or talk over each other, they address each other in the second person, or they express clearly different viewpoints in alternating turns.
+
+## Output
+Return ONLY valid JSON (no markdown fences, no commentary):
+{
+  "singleSpeaker": true,
+  "speakerId": "speaker_1",
+  "summary": "Brief 1-sentence description of who is speaking"
+}
+Use an existing speaker ID from the Speakers list for speakerId. Set singleSpeaker to false when more than one person is really speaking.`;
+
+/** Evenly samples turns so the audit prompt stays small on very long transcripts. */
+function sampleTurnsForAudit(
+  turns: TranscriptTurn[],
+  max: number
+): Array<{ turn: TranscriptTurn; index: number }> {
+  if (turns.length <= max) {
+    return turns.map((turn, index) => ({ turn, index }));
+  }
+  const picked: Array<{ turn: TranscriptTurn; index: number }> = [];
+  const step = (turns.length - 1) / (max - 1);
+  for (let i = 0; i < max; i++) {
+    const index = Math.round(i * step);
+    if (picked.length === 0 || picked[picked.length - 1].index !== index) {
+      picked.push({ turn: turns[index], index });
+    }
+  }
+  return picked;
+}
+
+export function buildTranscriptSpeakerAuditUserPrompt(
+  session: DialogueSession,
+  turns: TranscriptTurn[]
+): string {
+  const speakerList =
+    session.speakers.length === 0
+      ? "(None)"
+      : session.speakers
+          .map((s) => `- ${s.id}: ${s.name}${s.role ? ` (${s.role})` : ""}`)
+          .join("\n");
+
+  const sampled = sampleTurnsForAudit(turns, 120);
+  const lines = sampled
+    .map(({ turn, index }) => {
+      const preview =
+        turn.text.length > 200
+          ? `${turn.text.slice(0, 120)} … ${turn.text.slice(-80)}`
+          : turn.text;
+      return `[turn ${index + 1}] ${preview}`;
+    })
+    .join("\n");
+  const samplingNote =
+    sampled.length < turns.length
+      ? `\n(Showing ${sampled.length} of ${turns.length} turns, evenly sampled.)`
+      : "";
+
+  return `## Speakers
+${speakerList}
+
+## Transcript (chronological, speaker labels omitted because they are unreliable)
+${lines}${samplingNote}
+
+Respond with JSON only.`;
+}

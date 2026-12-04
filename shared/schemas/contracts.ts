@@ -331,6 +331,15 @@ export const TranscribeSavedAudioRequestSchema = named(
 );
 export type TranscribeSavedAudioRequest = z.infer<typeof TranscribeSavedAudioRequestSchema>;
 
+export const DiarizeSavedAudioRequestSchema = named(
+  "DiarizeSavedAudioRequest",
+  z.object({
+    diarizationModel: z.string().optional(),
+  }),
+  "Re-run speaker diarization over the saved audio and update the existing turns' speaker labels."
+);
+export type DiarizeSavedAudioRequest = z.infer<typeof DiarizeSavedAudioRequestSchema>;
+
 export const TrimAudioRequestSchema = named(
   "TrimAudioRequest",
   z.object({

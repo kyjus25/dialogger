@@ -646,6 +646,40 @@ export function App() {
     }
   };
 
+  const handleReDiarize = async () => {
+    if (!session) return;
+    const targetId = session.id;
+    pendingClientJobsRef.current.add(targetId);
+    patchSessionLive(targetId, {
+      isTranscribing: true,
+      speechProgress: undefined,
+      speechStageStartedAt: Date.now(),
+    });
+    setSelectedNodeId(null);
+    setHighlightedNodeIds(new Set());
+    try {
+      await api.diarizeSavedAudio(targetId, {
+        diarizationModel: session.speechConfig.diarizationModel,
+      });
+    } catch (err) {
+      failClientJob(targetId, "Speech", err);
+    } finally {
+      pendingClientJobsRef.current.delete(targetId);
+    }
+  };
+
+  const handleRemap = async () => {
+    if (!session) return;
+    try {
+      const reset = await api.resetMap(session.id);
+      cacheSession(reset.session);
+      await invalidateSessions();
+      await api.analyzeMap(session.id, false, true);
+    } catch (err) {
+      reportError("Mapper", err);
+    }
+  };
+
   const handleFixTranscript = async () => {
     if (!session || fixingTranscript) return;
     const targetId = session.id;
@@ -1035,6 +1069,9 @@ export function App() {
                     .catch((err) => reportError("Mapper", err))
                 }
                 onFixTranscript={() => void handleFixTranscript()}
+                onReDiarize={() => void handleReDiarize()}
+                onReTranscribe={() => void handleTranscribeSavedAudio(0)}
+                onRemap={() => void handleRemap()}
                 onDropAudioFile={(f) => void handleUploadAudio(f)}
               />
             ) : (

@@ -4,6 +4,7 @@ import type {
   DeletedResponse,
   DemoStartRequest,
   DemoStartResponse,
+  DiarizeSavedAudioRequest,
   ErrorResponse,
   FixTranscriptResponse,
   ImportTranscriptRequest,
@@ -176,6 +177,13 @@ export const api = {
     options?: TranscribeSavedAudioRequest
   ): Promise<JobStartedResponse> {
     return req(sessionUrl(sessionId, "/audio/transcribe"), json("POST", options));
+  },
+
+  diarizeSavedAudio(
+    sessionId: string,
+    options?: DiarizeSavedAudioRequest
+  ): Promise<JobStartedResponse> {
+    return req(sessionUrl(sessionId, "/audio/diarize"), json("POST", options));
   },
 
   trimSessionAudio(sessionId: string, params: TrimAudioRequest): Promise<SessionResponse> {
